@@ -63,7 +63,14 @@ local/peer port 位图和 sideband `ProbeRequest`。traffic class → EV profile
 `MrcSourceProfileConfig` 配置，descriptor 自带的 `wireProfile/evProfileId` 必须与之匹配；M3 还会检查
 profile、opcode/packet position、PMTU 分片和 message range（均用 assertion fail-stop）。
 
-**本轮明确未实现**（不要据此声称互操作或合规）：RoCE **ICRC**、IPv6 Structured EV、SRv6、
+EV entry 通过 `pathId` 指向 IPv4 Path Table（`MrcPathTableEntry`，32 项，独立 `pathTableConfigIn`
+配置端口）。表项为 `{pathId, outerDstIp, localPort, channel, valid, adminEnable}`：`outerDstIp`
+覆盖该路径的 IPv4 目的地址，`localPort`/`channel` 决定本地出口。未配置 path 的 EV 回退到
+自身 `channel` 和全局 `cfg.dstIp`；path 存在但 `adminEnable=0` 时该 EV 不会被选中。Path Table
+只影响 TX 侧 IPv4 外层目的地址，不做 IP-in-IP，也不改变 MRC 头部布局。
+
+**本轮明确未实现**（不要据此声称互操作或合规）：RoCE **ICRC**、IPv6、Structured EV、SRv6、
+uSID、128-bit outer destination、Path Table generation/MTU/ECMP hash 策略、
 WriteImm（`C9/CB` + ImmDt + RQMSN）、TSETH、on-wire 的 Reliability SACK/NACK/Probe/Port Status
 报文、以及 RX 侧对新实验 wire 的解析。OCP 文档自身的 UDP dport 4791/4971 冲突未在本仓库裁决，
 实验路径固定使用 4791。

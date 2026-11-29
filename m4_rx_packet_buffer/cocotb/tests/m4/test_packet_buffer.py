@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import random
+
 import cocotb
-from cocotb.triggers import RisingEdge
+from cocotb.triggers import RisingEdge, with_timeout
+from cocotb.utils import get_sim_time
 
 from openrdma_flow_tb.cocotb_bsv import PipeIn, PipeOut
 from openrdma_flow_tb.rx.bfm.common import assert_pipe_empty, pipe_get, pipe_put, reset_dut
@@ -70,6 +73,9 @@ async def test_four_lanes_store_and_read_exact_bytes(dut):
             response = await tb.read_word(lane, descriptor, word)
             assert int(response.valid) == 1
             assert int(response.tag.pack()) == int(descriptor.tag.pack())
+            assert int(response.low) == expected_word(payloads[lane], word)
+            expected_high = expected_word(payloads[lane], word + 1)
+            assert int(response.high) == expected_high
             rebuilt += int(response.low).to_bytes(32, "little")
         assert bytes(rebuilt[: len(payloads[lane])]) == payloads[lane]
         await pipe_put(
@@ -207,3 +213,127 @@ async def test_out_of_range_read_returns_invalid_without_memory_access(dut):
     assert int(error.code) == 6
     assert int(error.qpn) == 0
     await tb.read_word(0, descriptor, 0)
+
+
+def expected_word(payload: bytes, index: int) -> int:
+    return int.from_bytes(payload[index * 32 : (index + 1) * 32].ljust(32, b"\x00"), "little")
+
+
+@cocotb.test()
+async def test_pipelined_reads_backpressure_release_and_reuse(dut):
+    tb = PacketBufferTB(dut)
+    await reset_dut(dut)
+    payload = bytes((i * 71 + 19) & 255 for i in range(4138))
+    await tb.send(0, payload)
+    frame = await pipe_get(tb.frames[0], tb.clock, RxBufferedFrame)
+    indices = (0, 1, 2, 63, 64, 127, 128, 129)
+    for index in indices:
+        await pipe_put(tb.read_inputs[0], tb.clock, RxPayloadReadRequest(tag=frame.tag, wordIndex=index))
+    for _ in range(40):
+        await RisingEdge(tb.clock)
+    assert await tb.read_outputs[0].not_empty()
+    held_response = int(await tb.read_outputs[0].first())
+    await pipe_put(tb.releases[0], tb.clock, RxBufferRelease(tag=frame.tag))
+    for _ in range(12):
+        await RisingEdge(tb.clock)
+        assert int(await tb.read_outputs[0].first()) == held_response
+    for index in indices:
+        response = await pipe_get(tb.read_outputs[0], tb.clock, RxPayloadReadResponse)
+        assert int(response.valid) == 1
+        assert int(response.wordIndex) == index
+        assert int(response.low) == expected_word(payload, index)
+        assert int(response.high) == expected_word(payload, index + 1)
+    for _ in range(12):
+        await RisingEdge(tb.clock)
+    replacement = bytes((i * 31 + 43) & 255 for i in range(101))
+    await tb.send(0, replacement)
+    newer = await pipe_get(tb.frames[0], tb.clock, RxBufferedFrame)
+    assert int(newer.tag.slot) == int(frame.tag.slot)
+    assert int(newer.tag.generation) == (int(frame.tag.generation) + 1) & 255
+    for index in range(4):
+        response = await tb.read_word(0, newer, index)
+        assert int(response.low) == expected_word(replacement, index)
+        assert int(response.high) == expected_word(replacement, index + 1)
+    stale = await tb.read_word(0, frame, 0)
+    assert int(stale.valid) == int(stale.low) == int(stale.high) == 0
+    assert int((await pipe_get(tb.errors[0], tb.clock, RxError)).code) == 6
+
+
+@cocotb.test()
+async def test_random_read_write_overlap_and_response_stalls(dut):
+    tb = PacketBufferTB(dut)
+    await reset_dut(dut)
+
+    async def exercise(lane: int):
+        rng = random.Random(920 + lane)
+        payload = rng.randbytes(4138)
+        await tb.send(lane, payload)
+        frame = await pipe_get(tb.frames[lane], tb.clock, RxBufferedFrame)
+        indices = [0, 1, 128, 129] + [rng.randrange(130) for _ in range(80)]
+
+        async def requests():
+            for index in indices:
+                await pipe_put(tb.read_inputs[lane], tb.clock, RxPayloadReadRequest(tag=frame.tag, wordIndex=index))
+
+        async def responses():
+            for index in indices:
+                for _ in range(rng.randrange(12)):
+                    await RisingEdge(tb.clock)
+                response = await pipe_get(tb.read_outputs[lane], tb.clock, RxPayloadReadResponse)
+                assert int(response.valid) == 1
+                assert int(response.wordIndex) == index
+                assert int(response.tag.pack()) == int(frame.tag.pack())
+                assert int(response.low) == expected_word(payload, index)
+                assert int(response.high) == expected_word(payload, index + 1)
+
+        async def write_other():
+            other_payload = rng.randbytes(4096)
+            start = get_sim_time(unit="ns")
+            await tb.send(lane, other_payload)
+            # 128 beat 应维持每周期一次写入；2 ns 是 BFM 时钟，不是 STA 结论。
+            assert get_sim_time(unit="ns") - start <= (128 + 2) * 2
+
+        writer = cocotb.start_soon(write_other())
+        producer = cocotb.start_soon(requests())
+        await responses()
+        await producer
+        await writer
+        other = await pipe_get(tb.frames[lane], tb.clock, RxBufferedFrame)
+        assert int(other.tag.slot) != int(frame.tag.slot)
+        await assert_pipe_empty(tb.errors[lane], tb.clock)
+
+    tasks = [cocotb.start_soon(exercise(lane)) for lane in range(4)]
+    for task in tasks:
+        await with_timeout(task, 100_000, "ns")
+
+
+@cocotb.test()
+async def test_invalid_reads_error_backpressure_and_ordering(dut):
+    tb = PacketBufferTB(dut)
+    await reset_dut(dut)
+    await tb.send(1, b"valid frame")
+    frame = await pipe_get(tb.frames[1], tb.clock, RxBufferedFrame)
+
+    async def requests():
+        for _ in range(20):
+            await pipe_put(tb.read_inputs[1], tb.clock, RxPayloadReadRequest(tag=frame.tag, wordIndex=255))
+        await pipe_put(tb.read_inputs[1], tb.clock, RxPayloadReadRequest(tag=frame.tag, wordIndex=0))
+
+    async def responses():
+        for _ in range(20):
+            response = await pipe_get(tb.read_outputs[1], tb.clock, RxPayloadReadResponse)
+            assert int(response.wordIndex) == 255
+            assert int(response.valid) == int(response.low) == int(response.high) == 0
+        response = await pipe_get(tb.read_outputs[1], tb.clock, RxPayloadReadResponse)
+        assert int(response.valid) == 1
+        assert int(response.low) == expected_word(b"valid frame", 0)
+
+    producer = cocotb.start_soon(requests())
+    consumer = cocotb.start_soon(responses())
+    for _ in range(80):
+        await RisingEdge(tb.clock)
+    for _ in range(20):
+        assert int((await pipe_get(tb.errors[1], tb.clock, RxError)).code) == 6
+    await with_timeout(producer, 20_000, "ns")
+    await with_timeout(consumer, 20_000, "ns")
+    await assert_pipe_empty(tb.errors[1], tb.clock)

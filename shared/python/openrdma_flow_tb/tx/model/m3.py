@@ -70,6 +70,18 @@ class MrcEvEntryConfig(Struct):
         adminEnable=Bit1,
         entropy=Bit32,
         channel=Bit2,
+        pathId=Bit8,
+    )
+
+
+class MrcPathTableEntry(Struct):
+    _members_def = OrderedDict(
+        pathId=Bit8,
+        outerDstIp=Bit32,
+        localPort=Bit2,
+        channel=Bit2,
+        valid=Bit1,
+        adminEnable=Bit1,
     )
 
 
@@ -207,20 +219,28 @@ MRC_UDP_DESTINATION_PORT = 4791
 
 
 def mrc_header_bytes(
-    descriptor: PacketDescriptor, cfg: MacIpConfig, entropy: int
+    descriptor: PacketDescriptor,
+    cfg: MacIpConfig,
+    entropy: int,
+    outer_dst_ip: int | None = None,
 ) -> bytes:
-    """Byte-exact mirror of computeMrcHeader in MrcHeaders.bsv."""
+    """Byte-exact mirror of computeMrcHeader in MrcHeaders.bsv.
+
+    `outer_dst_ip` overrides the configured destination IP when an IPv4 Path
+    Table entry selected a path-specific outer destination.
+    """
     payload_length = int(descriptor.payloadLength)
     pad_bytes = (4 - payload_length % 4) % 4
     ip_length = payload_length + pad_bytes + 60
     udp_length = payload_length + pad_bytes + 40
+    dst_ip = int(cfg.dstIp) if outer_dst_ip is None else int(outer_dst_ip)
 
     ip = (
         b"\x45\x00"
         + ip_length.to_bytes(2, "big")
         + b"\x00\x00\x40\x00\x40\x11\x00\x00"
         + int(cfg.srcIp).to_bytes(4, "big")
-        + int(cfg.dstIp).to_bytes(4, "big")
+        + dst_ip.to_bytes(4, "big")
     )
     ip = ip[:10] + ipv4_checksum(ip).to_bytes(2, "big") + ip[12:]
     udp = (
@@ -307,11 +327,12 @@ def expected_frame(
     payload: bytes,
     cfg: MacIpConfig,
     entropy: int = 0,
+    outer_dst_ip: int | None = None,
 ) -> Frame:
     validate_packet_descriptor(descriptor)
     assert len(payload) == int(descriptor.payloadLength)
     if int(descriptor.wireProfile) == WIRE_MRC_IPV4_ECMP_NO_ICRC:
-        header = mrc_header_bytes(descriptor, cfg, entropy)
+        header = mrc_header_bytes(descriptor, cfg, entropy, outer_dst_ip)
         trailer = b"\x00" * mrc_pad_bytes(descriptor)
     else:
         header = header_bytes(descriptor, cfg)

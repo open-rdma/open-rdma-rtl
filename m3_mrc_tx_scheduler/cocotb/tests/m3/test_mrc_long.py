@@ -59,6 +59,7 @@ async def randomized_mrc_paths_and_channel_masks(dut):
                 adminEnable=1,
                 entropy=entropy,
                 channel=index,
+                pathId=0,
             ),
         )
     for _ in range(4):

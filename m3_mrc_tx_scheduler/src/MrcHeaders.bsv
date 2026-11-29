@@ -17,9 +17,10 @@ typedef struct {
     Bit#(2)                padBytes;
 } ComputedHeader deriving(Bits, Eq, FShow);
 
-function Bit#(160) buildIpHeader(Bit#(16) totalLength, MacIpConfig cfg);
+function Bit#(160) buildIpHeaderTo(
+    Bit#(16) totalLength, MacIpConfig cfg, Bit#(32) dstIp);
     return {
-        cfg.dstIp[7:0], cfg.dstIp[15:8], cfg.dstIp[23:16], cfg.dstIp[31:24],
+        dstIp[7:0], dstIp[15:8], dstIp[23:16], dstIp[31:24],
         cfg.srcIp[7:0], cfg.srcIp[15:8], cfg.srcIp[23:16], cfg.srcIp[31:24],
         8'h00, 8'h00,
         8'h11,
@@ -29,6 +30,10 @@ function Bit#(160) buildIpHeader(Bit#(16) totalLength, MacIpConfig cfg);
         totalLength[7:0], totalLength[15:8],
         8'h00, 8'h45
     };
+endfunction
+
+function Bit#(160) buildIpHeader(Bit#(16) totalLength, MacIpConfig cfg);
+    return buildIpHeaderTo(totalLength, cfg, cfg.dstIp);
 endfunction
 
 function Bit#(64) buildUdpHeader(
@@ -175,7 +180,8 @@ function ComputedHeader computeMrcHeader(
     Bit#(16) udpLength = zeroExtend(descriptor.payloadLength) +
         zeroExtend(padBytes) + 16'd40;
 
-    Bit#(160) ip = buildIpHeader(ipLength, cfg);
+    Bit#(32) dstIp = path.pathValid == 1 ? path.outerDstIp : cfg.dstIp;
+    Bit#(160) ip = buildIpHeaderTo(ipLength, cfg, dstIp);
     Bit#(16) checksum = ipv4Checksum({ ip[159:96], 16'h0000, ip[79:0] });
     Bit#(160) finalIp = {
         ip[159:96], checksum[7:0], checksum[15:8], ip[79:0]

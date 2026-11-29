@@ -20,18 +20,13 @@ from openrdma_flow_tb.rx.model.types import (
 RKEY = 0x12345678
 
 
-def qp_config(qpn: int, initial_psn: int) -> RxQpConfig:
-    return RxQpConfig(
-        valid=1,
-        qpn=qpn,
-        initialPsn=initial_psn,
-        pmtu=0,
-        rkey=RKEY,
-        virtualBase=0x1000,
-        physicalBase=0x8000,
-        regionBytes=0x10000,
-        remoteWrite=1,
+def qp_config(qpn: int, initial_psn: int, **overrides) -> RxQpConfig:
+    fields = dict(
+        valid=1, qpn=qpn, initialPsn=initial_psn, pmtu=0, rkey=RKEY,
+        virtualBase=0x1000, physicalBase=0x8000, regionBytes=0x10000, remoteWrite=1,
     )
+    fields.update(overrides)
+    return RxQpConfig(**fields)
 
 
 def retired(
@@ -327,3 +322,138 @@ async def test_stale_flag_response_epoch_reports_original_identity(dut):
     error = await pipe_get(tb.errors, tb.clock, RxError)
     assert (int(error.qpn), int(error.psn), int(error.code)) == (7, 99, 15)
     assert int(await tb.fault()) == 1
+
+
+async def reset_again(dut):
+    dut.RST_N.value = 0
+    for _ in range(4):
+        await RisingEdge(dut.CLK)
+    dut.RST_N.value = 1
+    for _ in range(4):
+        await RisingEdge(dut.CLK)
+
+
+@cocotb.test()
+async def test_split_address_arithmetic_boundaries(dut):
+    import random
+
+    tb = OrderedTB(dut)
+    await reset_dut(dut)
+    limit = 1 << 64
+    # (VA base, PA base, region bytes, flag VA)：覆盖跨32-bit借位/进位与64-bit边界。
+    cases = [
+        (0xFFFFFFFC, 0x1FFFFFFFE, 16, 0x100000000),
+        (0x100000004, 0x8000, 16, 0x100000000),
+        (0, limit - 4, 4, 0),
+        (0, limit - 3, 4, 0),
+        (0, limit - 8, 16, 8),
+        (0, 0, limit - 1, limit - 4),
+        (0, 0, limit - 1, limit - 8),
+        (limit - 4, 0x1000, 4, limit - 4),
+        (0x1000, 0x8000, 3, 0x1000),
+        (0x1000, 0x8000, 4, 0x1001),
+    ]
+    rng = random.Random(808400)
+    for _ in range(40):
+        base = rng.randrange(limit)
+        offset = rng.choice((0, 4, 0xFFFFFFFC, 0x100000000, 0x100000004))
+        addr = ((base + offset) & (limit - 1)) & ~3
+        physical = rng.choice((rng.randrange(limit), limit - 4, limit - 0x100000000))
+        region = rng.choice((4, offset + 4, max(0, offset - 4), limit - 1))
+        cases.append((base, physical, region, addr))
+    for case_no, (base, physical, region, addr) in enumerate(cases):
+        if case_no:
+            await reset_again(dut)
+        cfg = qp_config(7, 100, virtualBase=base, physicalBase=physical, regionBytes=region)
+        await tb.initialize([cfg])
+        flag = RxOrderedFlagIngress(qpn=7, barrierPsn=99, flagAddr=addr, rkey=RKEY, value=case_no)
+        await pipe_put(tb.flags, tb.clock, flag)
+        offset = addr - base
+        valid = addr % 4 == 0 and offset >= 0 and offset + 4 <= region and physical + offset + 4 <= limit
+        if valid:
+            request = await pipe_get(tb.flag_requests, tb.clock, RxFlagDmaRequest)
+            assert int(request.addr) == physical + offset, (case_no, base, addr)
+            assert int(request.value) == case_no
+            assert int(await tb.fault()) == 0
+        else:
+            error = await pipe_get(tb.errors, tb.clock, RxError)
+            assert int(error.code) == 12, (case_no, base, addr)
+            assert int(await tb.fault()) == 1
+
+
+@cocotb.test()
+async def test_same_qp_pipeline_checks_latest_barrier_and_unique_qpn(dut):
+    tb = OrderedTB(dut)
+    await reset_dut(dut)
+    for delta in (-1, 0x800000):
+        await tb.initialize([qp_config(7, 100)])
+        for barrier in (110, (110 + delta) & 0xFFFFFF):
+            await pipe_put(tb.flags, tb.clock, RxOrderedFlagIngress(qpn=7,
+                barrierPsn=barrier, flagAddr=0x2000, rkey=RKEY, value=1))
+        error = await pipe_get(tb.errors, tb.clock, RxError)
+        assert int(error.code) == 12
+        await reset_again(dut)
+    # 重复QPN即使仅一份有权限也必须失败，不能按权限过滤后误认为唯一。
+    invalid_cfg = qp_config(7, 100, remoteWrite=0)
+    await tb.initialize([qp_config(7, 100), invalid_cfg])
+    await pipe_put(tb.flags, tb.clock, RxOrderedFlagIngress(qpn=7,
+        barrierPsn=99, flagAddr=0x2000, rkey=RKEY, value=1))
+    assert int((await pipe_get(tb.errors, tb.clock, RxError)).code) == 12
+    # 宽配置不复位，但有效位必须复位；旧 QPN 绝不能在下一轮继续匹配。
+    await reset_again(dut)
+    await tb.configure_epoch(value=2)
+    await tb.start_method()
+    await pipe_put(tb.flags, tb.clock, RxOrderedFlagIngress(qpn=7,
+        barrierPsn=99, flagAddr=0x2000, rkey=RKEY, value=1))
+    assert int((await pipe_get(tb.errors, tb.clock, RxError)).code) == 12
+
+
+@cocotb.test()
+async def test_response_progress_with_blocked_completion_and_retire_traffic(dut):
+    tb = OrderedTB(dut)
+    await reset_dut(dut)
+    await tb.initialize([qp_config(7, 100)])
+    for i in range(2):
+        await pipe_put(tb.flags, tb.clock, RxOrderedFlagIngress(qpn=7, barrierPsn=99,
+            flagAddr=0x2000 + 4 * i, rkey=RKEY, value=i))
+    first = await pipe_get(tb.flag_requests, tb.clock, RxFlagDmaRequest)
+    await pipe_get(tb.credits, tb.clock, RxOrderedCredit)
+    # 填满 CQE 队列，但不取走：不带 CQE 的 retire 和成功 response 仍须推进。
+    for seq in range(8):
+        await pipe_put(tb.retire, tb.clock, retired(seq, 0, 7, 100 + seq, 100 + seq, complete=1))
+    for _ in range(16):
+        await RisingEdge(tb.clock)
+    await pipe_put(tb.retire, tb.clock, retired(8, 0, 7, 108, 108))
+    await tb.complete_flag(first)
+    second = await pipe_get(tb.flag_requests, tb.clock, RxFlagDmaRequest, cycles=200)
+    assert int(second.value) == 1
+    for _ in range(8):
+        await RisingEdge(tb.clock)
+    assert int(await tb.dma_ack[0]()) == 108
+    assert int(await tb.fault()) == 0
+
+
+@cocotb.test()
+async def test_credit_full_stalls_request_without_losing_selected_entry(dut):
+    tb = OrderedTB(dut)
+    await reset_dut(dut)
+    await tb.initialize([qp_config(7, 100)])
+    for i in range(8):
+        await pipe_put(tb.flags, tb.clock, RxOrderedFlagIngress(qpn=7, barrierPsn=99,
+            flagAddr=0x2000 + 4 * i, rkey=RKEY, value=i))
+        request = await pipe_get(tb.flag_requests, tb.clock, RxFlagDmaRequest)
+        await tb.complete_flag(request)
+    await pipe_put(tb.flags, tb.clock, RxOrderedFlagIngress(qpn=7, barrierPsn=99,
+        flagAddr=0x2100, rkey=RKEY, value=8))
+    for _ in range(30):
+        await RisingEdge(tb.clock)
+    assert not await tb.flag_requests.not_empty()
+    first_credit = await pipe_get(tb.credits, tb.clock, RxOrderedCredit)
+    assert int(first_credit.orderedGrantLimit) == 5
+    request = await pipe_get(tb.flag_requests, tb.clock, RxFlagDmaRequest)
+    assert int(request.value) == 8
+    for expected in range(6, 14):
+        credit = await pipe_get(tb.credits, tb.clock, RxOrderedCredit)
+        assert int(credit.orderedGrantLimit) == expected
+    await tb.complete_flag(request)
+    assert int(await tb.fault()) == 0

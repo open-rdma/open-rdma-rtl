@@ -13,8 +13,9 @@ from cocotb.triggers import RisingEdge
 from openrdma_flow_tb.tx.bfm.m2 import payload_bytes
 from openrdma_flow_tb.tx.bfm.m3 import (
     TB, collect_commit, collect_frame, collect_no_path, collect_probe,
-    configure, configure_ev_entry, configure_ev_policy, configure_source_route,
-    pipe_quiet, send_packet, send_path_feedback, update_port_status, wait_egress,
+    configure, configure_ev_entry, configure_ev_policy, configure_path_entry,
+    configure_source_route, pipe_quiet, send_packet, send_path_feedback,
+    update_port_status, wait_egress,
 )
 from openrdma_flow_tb.tx.model.m2 import (
     OP_MRC_WRITE_FIRST,
@@ -25,7 +26,7 @@ from openrdma_flow_tb.tx.model.m2 import (
 )
 from openrdma_flow_tb.tx.model.m3 import (
     EV_FB_ALWAYS_SKIP, EV_FB_ECN, EV_FB_PROBE_GOOD, MrcEvEntryConfig,
-    MrcPathFeedback, expected_frame,
+    MrcPathFeedback, MrcPathTableEntry, expected_frame,
 )
 from tests.m3.test_scheduler import CFG, descriptor
 
@@ -78,7 +79,13 @@ async def configure_mrc(tb: TB, mrc_mask: int = 0b0001, **kwargs) -> None:
 
 
 async def add_ev(
-    tb: TB, profile: int, index: int, channel: int, entropy: int, valid: int = 1
+    tb: TB,
+    profile: int,
+    index: int,
+    channel: int,
+    entropy: int,
+    valid: int = 1,
+    path_id: int = 0,
 ) -> None:
     await configure_ev_entry(
         tb,
@@ -89,6 +96,30 @@ async def add_ev(
             adminEnable=valid,
             entropy=entropy,
             channel=channel,
+            pathId=path_id,
+        ),
+    )
+    for _ in range(2):
+        await RisingEdge(tb.clock)
+
+
+async def add_path(
+    tb: TB,
+    path_id: int,
+    outer_dst_ip: int,
+    local_port: int,
+    channel: int,
+    valid: int = 1,
+) -> None:
+    await configure_path_entry(
+        tb,
+        MrcPathTableEntry(
+            pathId=path_id,
+            outerDstIp=outer_dst_ip,
+            localPort=local_port,
+            channel=channel,
+            valid=valid,
+            adminEnable=valid,
         ),
     )
     for _ in range(2):
@@ -114,12 +145,15 @@ async def send_and_check(
     channel: int,
     entropy: int = 0xDEADBEEF,
     source: str = "first",
+    outer_dst_ip: int | None = None,
 ) -> None:
     await send_packet(tb, desc, payload, source=source)
     commit = await collect_commit(tb)
     assert int(commit.channel) == channel, (int(commit.channel), channel)
     frame = await collect_frame(tb, channel)
-    expected = expected_frame(desc, payload, CFG, entropy=entropy)
+    expected = expected_frame(
+        desc, payload, CFG, entropy=entropy, outer_dst_ip=outer_dst_ip
+    )
     assert frame.data == expected.data, (frame.data.hex(), expected.data.hex())
     # BTH byte 8 carries AR in bit 7; final/only packets request the tail ACK.
     assert bool(frame.data[50] & 0x80) == bool(int(desc.isLast))
@@ -426,3 +460,69 @@ async def unrelated_start_does_not_duplicate_no_path_event(dut):
     assert int(commit.requestId) == 91
     assert await collect_frame(tb, 0) == expected_frame(control, control_payload, CFG)
     assert await pipe_quiet(tb.no_path, tb.clock) is True
+
+
+@cocotb.test(timeout_time=100_000, timeout_unit="ns")
+async def mrc_path_table_selects_outer_destination(dut):
+    tb = TB(dut)
+    await tb.reset()
+    await configure_mrc(tb, channel_enable=0xF)
+    await add_ev(tb, 0, 0, channel=0, entropy=0x1111, path_id=0)
+    await add_ev(tb, 0, 1, channel=0, entropy=0x2222, path_id=1)
+    await add_path(
+        tb, path_id=0, outer_dst_ip=0x0A000002, local_port=0, channel=0
+    )
+    await add_path(
+        tb, path_id=1, outer_dst_ip=0x0A000003, local_port=1, channel=1
+    )
+
+    for index, (channel, entropy, dst) in enumerate(
+        ((0, 0x1111, 0x0A000002), (1, 0x2222, 0x0A000003))
+    ):
+        payload = payload_bytes(64 + index, seed=index)
+        desc = mrc_descriptor(
+            request_id=100 + index,
+            payload_length=len(payload),
+            psn=0xF00 + index,
+        )
+        await send_and_check(
+            tb,
+            desc,
+            payload,
+            channel,
+            entropy=entropy,
+            outer_dst_ip=dst,
+        )
+
+    await wait_egress(tb, 2)
+    assert [int(event.evIndex) for event in tb.egress_events[:2]] == [0, 1]
+
+
+@cocotb.test(timeout_time=100_000, timeout_unit="ns")
+async def mrc_path_table_skips_disabled_local_port(dut):
+    tb = TB(dut)
+    await tb.reset()
+    await configure_mrc(tb, channel_enable=0b0111)
+    await add_ev(tb, 0, 0, channel=0, entropy=0x3333, path_id=0)
+    await add_ev(tb, 0, 1, channel=0, entropy=0x4444, path_id=1)
+    await add_path(
+        tb, path_id=0, outer_dst_ip=0x0A000004, local_port=3, channel=3
+    )
+    await add_path(
+        tb, path_id=1, outer_dst_ip=0x0A000005, local_port=0, channel=0
+    )
+
+    payload = payload_bytes(32, seed=5)
+    desc = mrc_descriptor(
+        request_id=110, payload_length=len(payload), psn=0xF10
+    )
+    await send_and_check(
+        tb,
+        desc,
+        payload,
+        0,
+        entropy=0x4444,
+        outer_dst_ip=0x0A000005,
+    )
+    await wait_egress(tb, 1)
+    assert int(tb.egress_events[0].evIndex) == 1

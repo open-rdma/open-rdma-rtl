@@ -27,7 +27,22 @@ typedef struct {
     Bit#(1)       adminEnable;
     Bit#(32)      entropy;
     Bit#(2)       channel;
+    Bit#(8)       pathId;
 } MrcEvEntryConfig deriving(Bits, Eq, FShow);
+
+// IPv4 Path Table entry. `outerDstIp` is the IPv4 form of the paper's SRv6
+// outer destination; the control plane assigns one path-specific IPv4 DA per
+// path. `localPort` is the local FTile port; `channel` is the TX channel inside
+// that port. IPv4-only builds deliberately do not carry a segment list or uSID
+// stack: standard SRv6/uSID requires IPv6 and is out of scope.
+typedef struct {
+    Bit#(8)  pathId;
+    Bit#(32) outerDstIp;
+    Bit#(2)  localPort;
+    Bit#(2)  channel;
+    Bit#(1)  valid;
+    Bit#(1)  adminEnable;
+} MrcPathTableEntry deriving(Bits, Eq, FShow);
 
 typedef struct {
     Bit#(16) skipHoldCycles;
@@ -65,6 +80,10 @@ typedef struct {
     Bit#(8)       generation;
     Bit#(32)      entropy;
     Bit#(2)       channel;
+    Bit#(8)       pathId;
+    Bit#(32)      outerDstIp;
+    Bit#(2)       localPort;
+    Bit#(1)       pathValid;
 } MrcResolvedPath deriving(Bits, Eq, FShow);
 
 typedef struct {

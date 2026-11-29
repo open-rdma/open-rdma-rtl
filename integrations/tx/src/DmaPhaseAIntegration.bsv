@@ -318,6 +318,7 @@ interface DmaPhaseAIntegrationIfc;
     // ports idle; the direct integration tests drive them.
     interface PipeIn#(MrcSourceProfileConfig) sourceRouteConfigIn;
     interface PipeIn#(MrcEvEntryConfig) evEntryConfigIn;
+    interface PipeIn#(MrcPathTableEntry) pathTableConfigIn;
     interface PipeIn#(MrcEvPolicyConfig) evPolicyConfigIn;
     interface PipeIn#(MrcPortStatusUpdate) portStatusIn;
     interface PipeIn#(MrcPathFeedback) pathFeedbackIn;
@@ -366,6 +367,7 @@ module mkDmaPhaseAIntegration(DmaPhaseAIntegrationIfc);
     interface dmaMessageDoneOut = doneChecker.checkedOut;
     interface sourceRouteConfigIn = scheduler.sourceRouteConfigIn;
     interface evEntryConfigIn = scheduler.evEntryConfigIn;
+    interface pathTableConfigIn = scheduler.pathTableConfigIn;
     interface evPolicyConfigIn = scheduler.evPolicyConfigIn;
     interface portStatusIn = scheduler.portStatusIn;
     interface pathFeedbackIn = scheduler.pathFeedbackIn;

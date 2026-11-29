@@ -30,6 +30,8 @@ RDMA 数据通路的模块化 BSV/cocotb 树：TX 为 M0–M3，RX 为 M4–M8�
 - Python 公共代码使用 `openrdma_flow_tb.*`，production Retx codec 使用 `openrdma_flow.retx.codec`；禁止测试自行注入 sibling 路径。
 - 分片与 wire header 分离：M2 只产出语义 `PacketDescriptor` 与 payload，Ethernet/IPv4/UDP/BTH/RETH 只在 M3 `MrcHeaders.bsv` 生成。
 - 默认 wire profile 是 `WIRE_LEGACY_PRIVATE`；`WIRE_MRC_IPV4_ECMP_NO_ICRC` 是 TX-only 实验路径。
+- MRC 的 EV entry 通过 `pathId` 指向 IPv4 Path Table；Path Table（`MrcPathTableEntry`）只选择
+  TX 侧 IPv4 outer destination、local port 和 channel，不是 IPv6/SRv6/uSID，也不改变 MRC 头布局。
 - 物理目录变化必须先更新 `shared/make/modules.mk`，构建脚本和 Archify 不得重新散写 sibling 路径。
 
 ## Known pitfalls
@@ -38,6 +40,7 @@ RDMA 数据通路的模块化 BSV/cocotb 树：TX 为 M0–M3，RX 为 M4–M8�
 - `integrations/retx` 只连接 M9/M10/M11 seam；完整闭环在 `integrations/e2e`，不要把 seam 测试当成完整重传数据链路。
 - E2E 的丢包来自测试侧 wire model（frame 不注入 RX）。ICRC/CRC 未实现，因此不能检测 payload 位翻转。
 - M9 的 journal/record 在 ACK 后尚未回收复用；单次 E2E 场景受 64 个 journal slot 限制。M9/M10/M11、Retx seam 与 `integrations/e2e` 的 long target 目前都是显式 short alias。
-- 未实现、不得声称合规：ICRC、IPv6/SRv6、WriteImm、TSETH、on-wire SACK/NACK/Probe，以及 RX 侧实验 wire 解析。
+- 未实现、不得声称合规：ICRC、IPv6/SRv6/uSID、128-bit outer destination、Path Table
+  generation/MTU/ECMP hash 策略、WriteImm、TSETH、on-wire SACK/NACK/Probe，以及 RX 侧实验 wire 解析。
 
 <!-- /bmad:context -->

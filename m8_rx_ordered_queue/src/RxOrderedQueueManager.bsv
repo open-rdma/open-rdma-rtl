@@ -1,4 +1,3 @@
-// 这个包 RxOrderedQueueManager 是接收路径中的有序队列管理器。它位于 RxDmaPlacement 之后，负责处理接收侧的有序标志（flag）DMA 写入、DMA 退休、信用管理、完成通知和错误上报。核心思想是：每个 QP 维护一个有序队列，存放待发送的标志写入请求；只有当该 QP 的 DMA ACK 已经推进到某个 barrier PSN 之后，才允许发送对应的标志请求；发送时消耗信用并产生预期响应；收到响应后确认完成，最终产生上层可见的完成通知。
 package RxOrderedQueueManager;
 import Vector::*;
 import FIFOF::*;
@@ -14,10 +13,8 @@ Integer rxOrderedResponseQueueDepth = 4;
 Integer rxOrderedCreditQueueDepth = 8;
 Integer rxOrderedCompletionQueueDepth = 8;
 Integer rxOrderedErrorQueueDepth = 16;
-Integer rxOrderedFlagBytes = 4;
 Bit#(64) rxInitialOrderedGrantLimit = 64'd4;
 
-// 表示一个待发送的有序标志条目。
 typedef struct {
     RxOrderedSeq orderedSeq;
     TxQpn qpn;
@@ -26,21 +23,62 @@ typedef struct {
     Bit#(32) value;
 } RxOrderedEntry deriving(Bits, Eq, FShow);
 
-// 校验标志写入请求的访问权限和地址范围。
-function Bool rxOrderedFlagAccess(RxQpConfig cfg, RxOrderedFlagIngress flag);
-    Bit#(65) offset = zeroExtend(flag.flagAddr) - zeroExtend(cfg.virtualBase);
-    Bit#(65) endOffset = offset + fromInteger(rxOrderedFlagBytes);
-    Bit#(66) physical = zeroExtend(cfg.physicalBase) + zeroExtend(offset);
-    return cfg.remoteWrite && cfg.rkey == flag.rkey
-        && flag.flagAddr[1:0] == 0 && flag.flagAddr >= cfg.virtualBase
-        && endOffset <= zeroExtend(cfg.regionBytes)
-        && physical + fromInteger(rxOrderedFlagBytes) <= rxAddressLimit66();
+// 入口各级只保存静态配置；lastBarrier 与容量必须在最终提交时检查。
+typedef struct {
+    RxOrderedFlagIngress flag;
+    RxQpConfig cfg;
+    RxQpIndex qp;
+    Bool uniqueMatch;
+} RxOrderedDecoded deriving(Bits, Eq, FShow);
+
+typedef struct {
+    RxOrderedDecoded decoded;
+    Bit#(33) lowDifference;
+} RxOrderedOffsetLow deriving(Bits, Eq, FShow);
+
+typedef struct {
+    RxOrderedFlagIngress flag;
+    RxQpIndex qp;
+    Bool allowed;
+    Bit#(64) offset;
+    Bit#(64) physicalBase;
+    Bit#(64) regionBytes;
+} RxOrderedOffset deriving(Bits, Eq, FShow);
+
+typedef struct {
+    RxOrderedOffset translated;
+    Bit#(33) physicalLow;
+    Bit#(33) endLow;
+} RxOrderedAddressLow deriving(Bits, Eq, FShow);
+
+typedef struct {
+    RxOrderedFlagIngress flag;
+    RxQpIndex qp;
+    Bool allowed;
+    Bit#(65) physical;
+    Bit#(65) endOffset;
+    Bit#(64) regionBytes;
+} RxOrderedCheckedAddress deriving(Bits, Eq, FShow);
+
+// 分段 carry：不让 64-bit 递增串接在动态 QP mux 后面。
+function Bit#(64) rxOrderedIncrement(Bit#(64) value);
+    Bit#(16) a = value[15:0] + 1;
+    Bit#(16) b = value[31:16] + zeroExtend(pack(value[15:0] == '1));
+    Bit#(16) c = value[47:32] + zeroExtend(pack(value[31:0] == '1));
+    Bit#(16) d = value[63:48] + zeroExtend(pack(value[47:0] == '1));
+    return {d, c, b, a};
 endfunction
 
-// 把虚拟地址转换成物理 DMA 地址。
-function Bit#(64) rxOrderedFlagPhysical(RxQpConfig cfg,
-        RxOrderedFlagIngress flag);
-    return cfg.physicalBase + (flag.flagAddr - cfg.virtualBase);
+function Bool rxOrderedAddressFits(RxOrderedCheckedAddress value);
+    // 对 exclusive end 保留进位，禁止 64-bit 回绕伪装成合法地址。
+    Bool regionFits = value.endOffset[64] == 0
+        && (value.endOffset[63:32] < value.regionBytes[63:32]
+            || (value.endOffset[63:32] == value.regionBytes[63:32]
+                && value.endOffset[31:0] <= value.regionBytes[31:0]));
+    Bool physicalFits = value.physical[64] == 0
+        && (value.physical[63:32] != '1
+            || value.physical[31:0] <= 32'hfffffffc);
+    return value.allowed && regionFits && physicalFits;
 endfunction
 
 interface RxOrderedQueueManagerIfc;
@@ -59,17 +97,17 @@ interface RxOrderedQueueManagerIfc;
 endinterface
 
 module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
-    // 运行与配置状态：保存运行状态、epoch、各 QP 配置、DMA ACK、信用限额、上一个屏障 PSN。
     Reg#(Bool) running <- mkReg(False);
     Reg#(Bool) failed <- mkReg(False);
     Reg#(Bool) epochConfigured <- mkReg(False);
     Reg#(RxEpoch) currentEpoch <- mkReg(0);
-    Vector#(RxQpCount, Reg#(RxQpConfig)) cfgs <- replicateM(mkReg(unpack(0)));
+    // 只复位配置有效位，不把 reset 扇出到四份宽配置和未使用的 bank 数据。
+    Vector#(RxQpCount, Reg#(Bool)) cfgConfigured <- replicateM(mkReg(False));
+    Vector#(RxQpCount, Reg#(RxQpConfig)) cfgs <- replicateM(mkRegU);
     Vector#(RxQpCount, Reg#(TxPsn)) dmaAck <- replicateM(mkReg(0));
-    Vector#(RxQpCount, Reg#(Bit#(64))) grantLimit <- replicateM(mkReg(rxInitialOrderedGrantLimit));
+    Vector#(RxQpCount, Reg#(Bit#(64))) grantLimit <- replicateM(mkRegU);
     Vector#(RxQpCount, Reg#(Bool)) lastBarrierValid <- replicateM(mkReg(False));
-    Vector#(RxQpCount, Reg#(TxPsn)) lastBarrier <- replicateM(mkReg(0));
-    // 队列：每个 QP 一个有序队列，以及退休、入口、响应、信用、完成、错误队列。
+    Vector#(RxQpCount, Reg#(TxPsn)) lastBarrier <- replicateM(mkRegU);
     Vector#(RxQpCount, FIFOF#(RxOrderedEntry)) orderedQ <- replicateM(mkSizedFIFOF(rxOrderedQueueDepth));
     FIFOF#(RxDmaRetire) retireQ <- mkSizedFIFOF(rxOrderedRetireQueueDepth);
     FIFOF#(RxOrderedFlagIngress) ingressQ <- mkSizedFIFOF(rxOrderedIngressQueueDepth);
@@ -78,109 +116,168 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
     FIFOF#(RxCompletion) completionQ <- mkSizedFIFOF(rxOrderedCompletionQueueDepth);
     FIFOF#(RxError) errorQ <- mkSizedFIFOF(rxOrderedErrorQueueDepth);
 
-    // 全局序号与选择状态：维护退休期望序号、下一个有序序号、轮询游标、当前选中的标志条目、未完成标志响应等。
+    // 普通 FIFO 而非 bypass/pipeline FIFO：每级 ready 只依赖本级已寄存的占用。
+    FIFOF#(RxOrderedDecoded) decodedQ <- mkSizedFIFOF(2);
+    FIFOF#(RxOrderedOffsetLow) offsetLowQ <- mkSizedFIFOF(2);
+    FIFOF#(RxOrderedOffset) offsetQ <- mkSizedFIFOF(2);
+    FIFOF#(RxOrderedAddressLow) addressLowQ <- mkSizedFIFOF(2);
+    FIFOF#(RxOrderedCheckedAddress) checkedQ <- mkSizedFIFOF(2);
+
     Reg#(RxGlobalSeq) expectedRetire <- mkReg(0);
     Reg#(RxOrderedSeq) nextOrderedSeq <- mkReg(0);
     Reg#(RxQpIndex) selectionCursor <- mkReg(0);
     Reg#(Bool) selectedValid <- mkReg(False);
-    Reg#(RxQpIndex) selectedQp <- mkReg(0);
-    Reg#(RxOrderedEntry) selectedEntry <- mkReg(unpack(0));
+    Reg#(RxQpIndex) selectedQp <- mkRegU;
+    Reg#(RxOrderedEntry) selectedEntry <- mkRegU;
+    Reg#(Bit#(64)) selectedNextGrant <- mkRegU;
     Reg#(Bool) flagOutstanding <- mkReg(False);
-    Reg#(RxOrderedSeq) expectedFlagResponse <- mkReg(0);
-    RWire#(RxQpIndex) dequeueQp <- mkRWire;
+    Reg#(RxOrderedSeq) expectedFlagResponse <- mkRegU;
+    RWire#(Tuple2#(RxQpIndex, Bit#(64))) dequeueQp <- mkRWire;
+    RWire#(RxDmaRetire) updateAck <- mkRWire;
 
-    // 当 flagRequestOut.deq 被调用时，通过 dequeueQp 通知对应 QP 的有序队列出队。
     for (Integer i = 0; i < valueOf(RxQpCount); i = i + 1) begin
-        rule dequeueAcceptedFlag(dequeueQp.wget matches tagged Valid .qp
+        rule dequeueAcceptedFlag(dequeueQp.wget matches tagged Valid {.qp, .grant}
                 &&& qp == fromInteger(i));
             orderedQ[i].deq;
+            grantLimit[i] <= grant;
+        endrule
+        rule updateDmaAck(updateAck.wget matches tagged Valid .retired
+                &&& retired.qp == fromInteger(i));
+            dmaAck[i] <= retired.ackPsnAfterMerge;
         endrule
     end
 
-    // 处理来自 DMA 的退休信号。
-    rule processRetire(running && !failed);
+    // 成功路径不写 failed/errorQ，避免持续 retire 饿死成功 flag response。
+    rule retireWithoutCompletion(running && !failed && retireQ.first.success
+            && retireQ.first.globalSeq == expectedRetire && !retireQ.first.messageComplete);
         let retired = retireQ.first;
         retireQ.deq;
-        if (!retired.success || retired.globalSeq != expectedRetire) begin
-            errorQ.enq(RxError{qpn:retired.qpn, psn:retired.psn,
-                code:RX_ORDERED_BAD_RETIRE});
-            failed <= True;
-        end
-        else begin
-            expectedRetire <= expectedRetire + 1;
-            if (retired.ackValid)
-                dmaAck[retired.qp] <= retired.ackPsnAfterMerge;
-            if (retired.messageComplete)
-                completionQ.enq(RxCompletion{qpn:retired.qpn,
-                    lastPsn:retired.messageLastPsn,
-                    bytes:retired.messageBytes, success:True});
-        end
+        expectedRetire <= rxOrderedIncrement(expectedRetire);
+        if (retired.ackValid) updateAck.wset(retired);
+    endrule
+    rule retireWithCompletion(running && !failed && retireQ.first.success
+            && retireQ.first.globalSeq == expectedRetire && retireQ.first.messageComplete);
+        let retired = retireQ.first;
+        retireQ.deq;
+        expectedRetire <= rxOrderedIncrement(expectedRetire);
+        if (retired.ackValid) updateAck.wset(retired);
+        // CQE 表示 payload DMA retire，不等待 ordered flag 的 DMA response。
+        completionQ.enq(RxCompletion{qpn:retired.qpn, lastPsn:retired.messageLastPsn,
+            bytes:retired.messageBytes, success:True});
+    endrule
+    rule rejectBadRetire(running && !failed && (!retireQ.first.success
+            || retireQ.first.globalSeq != expectedRetire));
+        let retired = retireQ.first;
+        retireQ.deq;
+        errorQ.enq(RxError{qpn:retired.qpn, psn:retired.psn, code:RX_ORDERED_BAD_RETIRE});
+        failed <= True;
     endrule
 
-    // 计算下一个标志的匹配与顺序信息：对入口队列队首的标志请求，计算它匹配的 QP、是否满足顺序条件、是否有访问权限。
-    let nextFlag = ingressQ.first;
-    Bit#(RxQpCount) nextFlagMatchMask = 0;
-    Bit#(RxQpCount) nextFlagOrderMask = 0;
-    Bool nextFlagHasAccess = False;
-    for (Integer i = 0; i < valueOf(RxQpCount); i = i + 1) begin
-        Bool qpMatches = cfgs[i].valid && cfgs[i].qpn == nextFlag.qpn;
-        Bool qpOrdered = !lastBarrierValid[i]
-            || rxPsnAtOrAfter(nextFlag.barrierPsn, lastBarrier[i]);
-        nextFlagMatchMask[i] = pack(qpMatches);
-        nextFlagOrderMask[i] = pack(qpOrdered);
-        if (qpMatches && qpOrdered && rxOrderedFlagAccess(cfgs[i], nextFlag))
-            nextFlagHasAccess = True;
-    end
-    Bit#(3) nextFlagMatchCount = zeroExtend(pack(countOnes(nextFlagMatchMask)));
-
-    // 如果标志请求匹配的 QP 数不为 1，或没有访问权限，则拒绝。
-    rule rejectInvalidFlag(running && !failed && ingressQ.notEmpty
-            && (nextFlagMatchCount != 1 || !nextFlagHasAccess));
+    rule decodeFlag(running && !failed);
+        let flag = ingressQ.first;
+        Bit#(RxQpCount) mask = 0;
+        Bit#(SizeOf#(RxQpConfig)) cfgBits = 0;
+        RxQpIndex qp = 0;
+        for (Integer i = 0; i < valueOf(RxQpCount); i = i + 1) begin
+            Bool matchesQp = cfgConfigured[i] && cfgs[i].valid && cfgs[i].qpn == flag.qpn;
+            mask[i] = pack(matchesQp);
+            cfgBits = cfgBits | (matchesQp ? pack(cfgs[i]) : 0);
+            qp = qp | (matchesQp ? fromInteger(i) : 0);
+        end
+        decodedQ.enq(RxOrderedDecoded{flag:flag, cfg:unpack(cfgBits), qp:qp,
+            uniqueMatch:mask != 0 && (mask & (mask - 1)) == 0});
         ingressQ.deq;
-        errorQ.enq(RxError{qpn:nextFlag.qpn, psn:nextFlag.barrierPsn,
+    endrule
+
+    rule subtractOffsetLow(running && !failed);
+        let decoded = decodedQ.first;
+        Bit#(33) low = zeroExtend(decoded.flag.flagAddr[31:0])
+            - zeroExtend(decoded.cfg.virtualBase[31:0]);
+        offsetLowQ.enq(RxOrderedOffsetLow{decoded:decoded, lowDifference:low});
+        decodedQ.deq;
+    endrule
+
+    rule subtractOffsetHigh(running && !failed);
+        let value = offsetLowQ.first;
+        let decoded = value.decoded;
+        Bit#(33) high = zeroExtend(decoded.flag.flagAddr[63:32])
+            - zeroExtend(decoded.cfg.virtualBase[63:32]) - zeroExtend(value.lowDifference[32]);
+        Bool allowed = decoded.uniqueMatch && decoded.cfg.remoteWrite
+            && decoded.cfg.rkey == decoded.flag.rkey && decoded.flag.flagAddr[1:0] == 0
+            && high[32] == 0;
+        offsetQ.enq(RxOrderedOffset{flag:decoded.flag, qp:decoded.qp, allowed:allowed,
+            offset:{high[31:0], value.lowDifference[31:0]},
+            physicalBase:decoded.cfg.physicalBase, regionBytes:decoded.cfg.regionBytes});
+        offsetLowQ.deq;
+    endrule
+
+    rule addAddressLow(running && !failed);
+        let value = offsetQ.first;
+        Bit#(33) physicalLow = zeroExtend(value.physicalBase[31:0])
+            + zeroExtend(value.offset[31:0]);
+        Bit#(33) endLow = zeroExtend(value.offset[31:0]) + 4;
+        addressLowQ.enq(RxOrderedAddressLow{translated:value,
+            physicalLow:physicalLow, endLow:endLow});
+        offsetQ.deq;
+    endrule
+
+    rule addAddressHigh(running && !failed);
+        let value = addressLowQ.first;
+        let translated = value.translated;
+        Bit#(33) physicalHigh = zeroExtend(translated.physicalBase[63:32])
+            + zeroExtend(translated.offset[63:32]) + zeroExtend(value.physicalLow[32]);
+        Bit#(33) endHigh = zeroExtend(translated.offset[63:32]) + zeroExtend(value.endLow[32]);
+        checkedQ.enq(RxOrderedCheckedAddress{flag:translated.flag, qp:translated.qp,
+            allowed:translated.allowed, physical:{physicalHigh, value.physicalLow[31:0]},
+            endOffset:{endHigh, value.endLow[31:0]}, regionBytes:translated.regionBytes});
+        addressLowQ.deq;
+    endrule
+
+    let checked = checkedQ.first;
+    Bool addressFits = rxOrderedAddressFits(checked);
+    rule rejectInvalidAddress(running && !failed && !addressFits);
+        checkedQ.deq;
+        errorQ.enq(RxError{qpn:checked.flag.qpn, psn:checked.flag.barrierPsn,
             code:RX_ORDERED_BAD_FLAG});
         failed <= True;
     endrule
 
     for (Integer i = 0; i < valueOf(RxQpCount); i = i + 1) begin
-        // 若标志请求合法且对应 QP 有序队列不满，则接纳，分配 orderedSeq，更新该 QP 的 lastBarrier，递增 nextOrderedSeq；
-        rule admitOrderedFlag(running && !failed && ingressQ.notEmpty
-                && nextFlagMatchCount == 1 && cfgs[i].valid
-                && cfgs[i].qpn == nextFlag.qpn
-                && nextFlagOrderMask[i] == 1
-                && rxOrderedFlagAccess(cfgs[i], nextFlag)
-                && orderedQ[i].notFull);
-            ingressQ.deq;
-            orderedQ[i].enq(RxOrderedEntry{orderedSeq:nextOrderedSeq,
-                qpn:nextFlag.qpn, barrierPsn:nextFlag.barrierPsn,
-                dmaAddr:rxOrderedFlagPhysical(cfgs[i], nextFlag),
-                value:nextFlag.value});
-            lastBarrier[i] <= nextFlag.barrierPsn;
-            lastBarrierValid[i] <= True;
-            nextOrderedSeq <= nextOrderedSeq + 1;
+        Bool ordered = !lastBarrierValid[i]
+            || rxPsnAtOrAfter(checked.flag.barrierPsn, lastBarrier[i]);
+        rule rejectInvalidOrder(running && !failed && addressFits
+                && checked.qp == fromInteger(i) && !ordered);
+            checkedQ.deq;
+            errorQ.enq(RxError{qpn:checked.flag.qpn, psn:checked.flag.barrierPsn,
+                code:RX_ORDERED_BAD_FLAG});
+            failed <= True;
         endrule
-        // 若队列满，则拒绝并报 RX_ORDERED_QUEUE_FULL。
-        rule rejectOrderedOverflow(running && !failed && ingressQ.notEmpty
-                && nextFlagMatchCount == 1 && cfgs[i].valid
-                && cfgs[i].qpn == nextFlag.qpn
-                && nextFlagOrderMask[i] == 1
-                && rxOrderedFlagAccess(cfgs[i], nextFlag)
-                && !orderedQ[i].notFull);
-            ingressQ.deq;
-            errorQ.enq(RxError{qpn:nextFlag.qpn, psn:nextFlag.barrierPsn,
+        rule admitOrderedFlag(running && !failed && addressFits
+                && checked.qp == fromInteger(i) && ordered && orderedQ[i].notFull);
+            checkedQ.deq;
+            orderedQ[i].enq(RxOrderedEntry{orderedSeq:nextOrderedSeq,
+                qpn:checked.flag.qpn, barrierPsn:checked.flag.barrierPsn,
+                dmaAddr:truncate(checked.physical), value:checked.flag.value});
+            lastBarrier[i] <= checked.flag.barrierPsn;
+            lastBarrierValid[i] <= True;
+            nextOrderedSeq <= rxOrderedIncrement(nextOrderedSeq);
+        endrule
+        rule rejectOrderedOverflow(running && !failed && addressFits
+                && checked.qp == fromInteger(i) && ordered && !orderedQ[i].notFull);
+            checkedQ.deq;
+            errorQ.enq(RxError{qpn:checked.flag.qpn, psn:checked.flag.barrierPsn,
                 code:RX_ORDERED_QUEUE_FULL});
             failed <= True;
         endrule
-    end
 
-    // 轮询选择下一个可发送的标志条目。
-    for (Integer i = 0; i < valueOf(RxQpCount); i = i + 1) begin
+        // 静态 bank 的计数器先加一再寄存；公开 deq 只使用寄存结果。
         rule selectEligibleFlag(running && !failed && !selectedValid
                 && !flagOutstanding && selectionCursor == fromInteger(i)
                 && orderedQ[i].notEmpty
                 && rxPsnAtOrAfter(dmaAck[i], orderedQ[i].first.barrierPsn));
             selectedEntry <= orderedQ[i].first;
             selectedQp <= fromInteger(i);
+            selectedNextGrant <= rxOrderedIncrement(grantLimit[i]);
             selectedValid <= True;
             selectionCursor <= fromInteger((i + 1) % valueOf(RxQpCount));
         endrule
@@ -197,37 +294,34 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
         endrule
     end
 
-    // 处理标志 DMA 响应。
-    rule consumeFlagResponse(running && !failed && flagOutstanding);
+    rule consumeGoodFlagResponse(running && !failed && flagOutstanding
+            && flagResponseQ.first.success && flagResponseQ.first.orderedSeq == expectedFlagResponse
+            && flagResponseQ.first.epoch == currentEpoch);
+        flagResponseQ.deq;
+        flagOutstanding <= False;
+    endrule
+    rule rejectBadFlagResponse(running && !failed && flagOutstanding
+            && (!flagResponseQ.first.success || flagResponseQ.first.orderedSeq != expectedFlagResponse
+                || flagResponseQ.first.epoch != currentEpoch));
         let response = flagResponseQ.first;
         flagResponseQ.deq;
-        if (response.orderedSeq != expectedFlagResponse
-                || response.epoch != currentEpoch || !response.success) begin
-            errorQ.enq(RxError{qpn:selectedEntry.qpn,
-                psn:selectedEntry.barrierPsn,
-                code:response.success ? RX_FLAG_DMA_BAD_RESPONSE : RX_FLAG_DMA_FAILED});
-            failed <= True;
-        end
-        else begin
-            flagOutstanding <= False;
-        end
+        errorQ.enq(RxError{qpn:selectedEntry.qpn, psn:selectedEntry.barrierPsn,
+            code:response.success ? RX_FLAG_DMA_BAD_RESPONSE : RX_FLAG_DMA_FAILED});
+        failed <= True;
     endrule
-
-    // 当没有未完成标志请求却收到响应时，视为陈旧响应。
     rule rejectStaleFlagResponse(running && !failed && !flagOutstanding);
-        let response = flagResponseQ.first;
         flagResponseQ.deq;
         errorQ.enq(RxError{qpn:0, psn:0, code:RX_FLAG_DMA_BAD_RESPONSE});
         failed <= True;
     endrule
 
-    // 提供 epoch 配置、QP 配置、启动、查询 DMA ACK 和故障标志。
     method Action configureEpoch(RxEpoch value) if (!running);
         currentEpoch <= value;
         epochConfigured <= True;
     endmethod
     method Action configure(RxQpIndex index, RxQpConfig cfg) if (!running);
         cfgs[index] <= cfg;
+        cfgConfigured[index] <= True;
         dmaAck[index] <= cfg.initialPsn - 1;
         grantLimit[index] <= rxInitialOrderedGrantLimit;
         lastBarrierValid[index] <= False;
@@ -238,42 +332,32 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
     endmethod
     method TxPsn dmaAckPsn(RxQpIndex index) = dmaAck[index];
     method Bool faulted = failed;
-    // 接口 retireIn：接收 DMA 退休，只有运行、未故障且队列不满时允许。
     interface retireIn = interface PipeIn;
         method Action enq(RxDmaRetire value) if (running && !failed && retireQ.notFull);
             retireQ.enq(value);
         endmethod
         method Bit#(1) notFull = pack(running && !failed && retireQ.notFull);
     endinterface;
-    // 接口 orderedFlagIn：接收有序标志写入请求。
     interface orderedFlagIn = interface PipeIn;
-        method Action enq(RxOrderedFlagIngress value)
-                if (running && !failed && ingressQ.notFull);
+        method Action enq(RxOrderedFlagIngress value) if (running && !failed && ingressQ.notFull);
             ingressQ.enq(value);
         endmethod
         method Bit#(1) notFull = pack(running && !failed && ingressQ.notFull);
     endinterface;
-    // 接口 flagRequestOut：输出标志 DMA 请求。只有运行、未故障、选择有效且队列不满时允许。
     interface flagRequestOut = interface PipeOut;
-        method RxFlagDmaRequest first if (running && !failed && selectedValid
-                && creditQ.notFull);
-            return RxFlagDmaRequest{orderedSeq:selectedEntry.orderedSeq,
-                epoch:currentEpoch, qpn:selectedEntry.qpn, barrierPsn:selectedEntry.barrierPsn,
+        method RxFlagDmaRequest first if (running && !failed && selectedValid && creditQ.notFull);
+            return RxFlagDmaRequest{orderedSeq:selectedEntry.orderedSeq, epoch:currentEpoch,
+                qpn:selectedEntry.qpn, barrierPsn:selectedEntry.barrierPsn,
                 addr:selectedEntry.dmaAddr, value:selectedEntry.value};
         endmethod
-        method Action deq if (running && !failed && selectedValid
-                && creditQ.notFull);
-            dequeueQp.wset(selectedQp);
-            let nextGrant = grantLimit[selectedQp] + 1;
-            grantLimit[selectedQp] <= nextGrant;
-            creditQ.enq(RxOrderedCredit{qpn:selectedEntry.qpn,
-                orderedGrantLimit:nextGrant});
+        method Action deq if (running && !failed && selectedValid && creditQ.notFull);
+            dequeueQp.wset(tuple2(selectedQp, selectedNextGrant));
+            creditQ.enq(RxOrderedCredit{qpn:selectedEntry.qpn, orderedGrantLimit:selectedNextGrant});
             expectedFlagResponse <= selectedEntry.orderedSeq;
             flagOutstanding <= True;
             selectedValid <= False;
         endmethod
-        method Bit#(1) notEmpty = pack(running && !failed && selectedValid
-            && creditQ.notFull);
+        method Bit#(1) notEmpty = pack(running && !failed && selectedValid && creditQ.notFull);
     endinterface;
     interface flagResponseIn = toPipeIn(flagResponseQ);
     interface creditOut = toPipeOut(creditQ);

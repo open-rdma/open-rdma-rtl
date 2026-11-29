@@ -195,3 +195,203 @@ async def test_invalid_header_releases_slot_and_reports_exact_error(dut):
     oversized_error = await pipe_get(tb.error, tb.clock, RxError)
     await pipe_get(tb.releases[0], tb.clock, RxBufferRelease)
     assert int(oversized_error.code) == 1
+
+
+@cocotb.test()
+async def test_pipelined_checksum_matches_independent_model(dut):
+    import random
+    from openrdma_flow_tb.rx.model.wire import ipv4_checksum
+
+    rng = random.Random(0x5400)
+    tb = ParserTB(dut)
+    await reset_dut(dut)
+    for index in range(128):
+        # 高位 IPv4 地址与 ID/TTL 变化覆盖多次进位，不仅翻转 checksum 一位。
+        cfg = NetworkConfig(
+            local_ip=rng.getrandbits(32) if index % 8 else 0xFFFFFFFF,
+            peer_ip=rng.getrandbits(32) if index % 8 else 0xFFFFFFFF,
+        )
+        await tb.configure_method(cfg=RxNetworkConfig(
+            localMac=cfg.local_mac, localIp=cfg.local_ip,
+            peerMac=cfg.peer_mac, peerIp=cfg.peer_ip,
+        ).pack())
+        raw = bytearray(build_frame(
+            opcode=OP_WRITE_ONLY, qpn=0x123456, psn=index, payload=b"checksum",
+            remote_addr=rng.getrandbits(64), rkey=rng.getrandbits(32),
+            message_bytes=8, config=cfg,
+        ))
+        raw[18:20] = rng.getrandbits(16).to_bytes(2, "big")
+        raw[22] = rng.getrandbits(8)
+        raw[24:26] = bytes(2)
+        raw[24:26] = ipv4_checksum(bytes(raw[14:34])).to_bytes(2, "big")
+        bad = index % 3 == 0
+        if bad:
+            raw[24:26] = ((int.from_bytes(raw[24:26], "big") + 1) & 0xFFFF).to_bytes(2, "big")
+        assert (ipv4_checksum(bytes(raw[14:34])) != 0) == bad
+        lane = index % 4
+        descriptor = buffered_frame(bytes(raw), tag(lane, index % 16, index // 16))
+        await pipe_put(tb.inputs[lane], tb.clock, descriptor)
+        if bad:
+            error = await pipe_get(tb.error, tb.clock, RxError)
+            release = await pipe_get(tb.releases[lane], tb.clock, RxBufferRelease)
+            assert int(error.psn) == index and int(error.code) == 1
+            assert int(release.tag.pack()) == int(descriptor.tag.pack())
+        else:
+            packet = await pipe_get(tb.packets[lane], tb.clock, RxParsedPacket)
+            assert int(packet.psn) == index
+            assert int(packet.remoteAddr) == int.from_bytes(raw[58:66], "big")
+    await assert_pipe_empty(tb.error, tb.clock)
+
+
+@cocotb.test()
+async def test_length_padding_and_message_boundaries(dut):
+    tb = ParserTB(dut)
+    await reset_dut(dut)
+    await tb.configure()
+    cases = [
+        (OP_WRITE_MIDDLE, 4084, 0, True),
+        (OP_WRITE_MIDDLE, 4085, 0, False),
+        (OP_WRITE_ONLY, 4068, 4068, True),
+        (OP_WRITE_ONLY, 4069, 4069, False),
+        (OP_WRITE_FIRST, 1, 0, False),
+        (OP_WRITE_FIRST, 1, 0x01000000, True),
+        (OP_WRITE_FIRST, 1, 0x01000001, False),
+        (OP_WRITE_ONLY, 0, 1, False),
+    ]
+    for index, (opcode, length, message, good) in enumerate(cases):
+        lane = index % 4
+        frame = build_frame(opcode=opcode, qpn=7, psn=index, payload=b"x" * length,
+                            remote_addr=0x1000, rkey=8, message_bytes=message)
+        await pipe_put(tb.inputs[lane], tb.clock, buffered_frame(frame, tag(lane, index)))
+        if good:
+            packet = await pipe_get(tb.packets[lane], tb.clock, RxParsedPacket)
+            assert int(packet.payloadBytes) == length
+            assert int(packet.messageBytes) == message
+        else:
+            assert int((await pipe_get(tb.error, tb.clock, RxError)).psn) == index
+            await pipe_get(tb.releases[lane], tb.clock, RxBufferRelease)
+    for index, pad in enumerate((b"\x00", b"\x01")):
+        frame = build_frame(opcode=OP_WRITE_LAST, qpn=7, psn=100 + index, payload=b"x")
+        frame += pad * (60 - len(frame))
+        await pipe_put(tb.inputs[0], tb.clock, buffered_frame(frame, tag(0, index)))
+        if index == 0:
+            assert int((await pipe_get(tb.packets[0], tb.clock, RxParsedPacket)).payloadBytes) == 1
+        else:
+            await pipe_get(tb.error, tb.clock, RxError)
+            await pipe_get(tb.releases[0], tb.clock, RxBufferRelease)
+
+
+@cocotb.test()
+async def test_configuration_is_not_mixed_across_pipeline_stages(dut):
+    tb = ParserTB(dut)
+    await reset_dut(dut)
+    await tb.configure()
+    cfg_b = NetworkConfig(local_mac=0x123456789ABC, peer_mac=0xBC9876543210,
+                          local_ip=0xF1020304, peer_ip=0xE5060708)
+
+    def frame(cfg, psn):
+        return buffered_frame(build_frame(opcode=OP_WRITE_ONLY, qpn=7, psn=psn,
+                              payload=b"x", message_bytes=1, config=cfg), tag(0, psn))
+
+    await pipe_put(tb.inputs[0], tb.clock, frame(CFG, 1))
+    for _ in range(2):
+        await RisingEdge(tb.clock)
+    await tb.configure_method(cfg=RxNetworkConfig(
+        localMac=cfg_b.local_mac, localIp=cfg_b.local_ip,
+        peerMac=cfg_b.peer_mac, peerIp=cfg_b.peer_ip,
+    ).pack())
+    await pipe_put(tb.inputs[0], tb.clock, frame(cfg_b, 2))
+    await pipe_put(tb.inputs[0], tb.clock, frame(CFG, 3))
+    assert int((await pipe_get(tb.packets[0], tb.clock, RxParsedPacket)).psn) == 1
+    assert int((await pipe_get(tb.packets[0], tb.clock, RxParsedPacket)).psn) == 2
+    assert int((await pipe_get(tb.error, tb.clock, RxError)).psn) == 3
+    assert int((await pipe_get(tb.releases[0], tb.clock, RxBufferRelease)).tag.slot) == 3
+
+
+@cocotb.test()
+async def test_four_lanes_sustain_one_frame_per_cycle(dut):
+    from cocotb.triggers import FallingEdge
+
+    tb = ParserTB(dut)
+    await reset_dut(dut)
+    await tb.configure()
+    count = 64
+    sent = [0] * 4
+    received = [[] for _ in range(4)]
+    cycles = [[] for _ in range(4)]
+    for cycle in range(count + 40):
+        await FallingEdge(tb.clock)
+        for lane in range(4):
+            input_ready = int(getattr(dut, f"lane{lane}FrameIn_notFull").value)
+            fire = sent[lane] < count and input_ready
+            if fire:
+                descriptor = buffered_frame(build_frame(
+                    opcode=OP_WRITE_ONLY, qpn=7 + lane, psn=sent[lane],
+                    payload=b"stream", message_bytes=6), tag(lane, sent[lane] % 16))
+                getattr(dut, f"lane{lane}FrameIn_enq_value").value = descriptor.pack()
+                sent[lane] += 1
+            getattr(dut, f"EN_lane{lane}FrameIn_enq").value = int(fire)
+            ready = int(getattr(dut, f"lane{lane}PacketOut_notEmpty").value)
+            getattr(dut, f"EN_lane{lane}PacketOut_deq").value = ready
+            if ready:
+                packet = RxParsedPacket.unpack(int(getattr(dut, f"lane{lane}PacketOut_first").value))
+                received[lane].append(int(packet.psn))
+                cycles[lane].append(cycle)
+        await RisingEdge(tb.clock)
+    for lane in range(4):
+        assert received[lane] == list(range(count))
+        assert all(b - a == 1 for a, b in zip(cycles[lane], cycles[lane][1:])), cycles[lane]
+
+
+@cocotb.test()
+async def test_mixed_outputs_stall_and_resume_without_loss(dut):
+    tb = ParserTB(dut)
+    await reset_dut(dut)
+    await tb.configure()
+    count = 48
+
+    async def produce():
+        for index in range(count):
+            if index % 3 == 0:
+                raw = build_frame(opcode=OP_WRITE_ONLY, qpn=7, psn=index,
+                                  payload=b"x", message_bytes=1, ecn=3)
+            elif index % 3 == 1:
+                raw = build_ack_frame(qpn=7, psn=index, aeth=index, ecn=3)
+            else:
+                raw = bytearray(build_frame(opcode=OP_WRITE_ONLY, qpn=7, psn=index,
+                                            payload=b"x", message_bytes=1))
+                raw[24] ^= 1
+            await pipe_put(tb.inputs[0], tb.clock, buffered_frame(bytes(raw), tag(0, index % 16)))
+
+    producer = cocotb.start_soon(produce())
+    for _ in range(200):
+        await RisingEdge(tb.clock)
+    assert not await tb.inputs[0].not_full()
+    held = await tb.packets[0].first()
+    for _ in range(8):
+        await RisingEdge(tb.clock)
+        assert await tb.packets[0].first() == held
+
+    async def drain(pipe, cls, expected):
+        for index in expected:
+            value = await pipe_get(pipe, tb.clock, cls)
+            if cls is RxBufferRelease:
+                assert int(value.tag.slot) == index % 16
+            else:
+                assert int(value.psn) == index
+            # 各流不同消费间隔，制造相互独立的输出停顿。
+            for _ in range(index % 5):
+                await RisingEdge(tb.clock)
+
+    workers = [
+        cocotb.start_soon(drain(tb.packets[0], RxParsedPacket, range(0, count, 3))),
+        cocotb.start_soon(drain(tb.feedback, RxTxFeedback, range(1, count, 3))),
+        cocotb.start_soon(drain(tb.error, RxError, range(2, count, 3))),
+        cocotb.start_soon(drain(tb.ecn, RxEcnEvent, (i for i in range(count) if i % 3 != 2))),
+        cocotb.start_soon(drain(tb.releases[0], RxBufferRelease, (i for i in range(count) if i % 3 != 0))),
+    ]
+    await producer
+    for worker in workers:
+        await worker
+    for pipe in (tb.packets[0], tb.feedback, tb.error, tb.ecn, tb.releases[0]):
+        await assert_pipe_empty(pipe, tb.clock)

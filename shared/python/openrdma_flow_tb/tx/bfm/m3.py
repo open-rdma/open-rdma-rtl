@@ -10,9 +10,9 @@ from openrdma_flow_tb.cocotb_bsv import PipeIn, PipeOut
 from openrdma_flow_tb.tx.model.m2 import PacketDescriptor
 from openrdma_flow_tb.tx.model.m3 import (
     CfgResp, EthPacket, Frame, MacIpConfig, MrcEvEntryConfig, MrcEvPolicyConfig,
-    MrcNoPathEvent, MrcPathFeedback, MrcPortStatusUpdate, MrcProbeRequest,
-    MrcSourceProfileConfig, MrcTxCfgReq, TxCommit, TxEgressEvent,
-    frame_word_bytes, packet_payload_beats,
+    MrcNoPathEvent, MrcPathFeedback, MrcPathTableEntry, MrcPortStatusUpdate,
+    MrcProbeRequest, MrcSourceProfileConfig, MrcTxCfgReq, TxCommit,
+    TxEgressEvent, frame_word_bytes, packet_payload_beats,
 )
 
 
@@ -39,6 +39,9 @@ class TB:
             dut, "sourceRouteConfigPipeIn", self.clock
         )
         self.ev_entry_config = PipeIn(dut, "evEntryConfigPipeIn", self.clock)
+        self.path_table_config = PipeIn(
+            dut, "pathTableConfigPipeIn", self.clock
+        )
         self.ev_policy_config = PipeIn(dut, "evPolicyConfigPipeIn", self.clock)
         self.port_status = PipeIn(dut, "portStatusPipeIn", self.clock)
         self.path_feedback = PipeIn(dut, "pathFeedbackPipeIn", self.clock)
@@ -147,6 +150,10 @@ async def configure_source_route(
 
 async def configure_ev_entry(tb: TB, config: MrcEvEntryConfig) -> None:
     await tb.ev_entry_config.enq(config.pack())
+
+
+async def configure_path_entry(tb: TB, config: MrcPathTableEntry) -> None:
+    await tb.path_table_config.enq(config.pack())
 
 
 async def configure_ev_policy(

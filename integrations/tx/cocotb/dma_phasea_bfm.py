@@ -179,6 +179,7 @@ async def run_integration_scenario(
                 adminEnable=1,
                 entropy=mrc_entropy,
                 channel=mrc_channel,
+                pathId=0,
             ),
         )
         for _ in range(4):

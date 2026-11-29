@@ -83,6 +83,47 @@ typedef struct {
     RxBufferRelease releaseEvent;
     RxError error;
 } RxDecodeResult deriving(Bits, Eq, FShow);
+// 每级仅保存后续需要的候选字段；不反复搬运完整 header 或五类输出。
+typedef struct {
+    RxParsedPacket packet;
+    Bit#(32) aeth;
+    Bool envelope;
+    Bool validWrite;
+    Bool validAck;
+} RxDecodeCandidate deriving(Bits, Eq, FShow);
+
+typedef struct {
+    RxParsedPacket packet;
+    Bit#(32) aeth;
+    Bool baseOk;
+    Bool messageOk;
+    Bool writeOp;
+    Bool ackOp;
+    Bool paddingZero;
+    Bit#(16) ipBytes;
+    Bit#(16) udpBytes;
+    Bit#(13) frameBytes;
+    Bit#(17) logicalBytes;
+    Vector#(5, Bit#(17)) pairs;
+} RxHeaderStage deriving(Bits, Eq, FShow);
+
+typedef struct {
+    RxDecodeCandidate candidate;
+    Bit#(18) quad03;
+    Bit#(18) quad47;
+    Bit#(17) pair89;
+} RxGroupStage deriving(Bits, Eq, FShow);
+
+typedef struct {
+    RxDecodeCandidate candidate;
+    Bit#(20) total;
+} RxTotalStage deriving(Bits, Eq, FShow);
+
+typedef struct {
+    RxDecodeCandidate candidate;
+    Bit#(17) folded;
+} RxFoldStage deriving(Bits, Eq, FShow);
+
 // 一个 lane 的帧解码器对外接口
 interface RxFrameDecoderIfc;
     method Action configure(RxNetworkConfig cfg);
@@ -94,19 +135,49 @@ interface RxFrameDecoderIfc;
     interface PipeOut#(RxError) errorOut;
 endinterface
 
+// 浅队列使用有独立握手边界的两项寄存器 FIFO，避免推断小 RAM 的长控制路径。
+module mkRxParserQueue#(Integer depth)(FIFOF#(t)) provisos(Bits#(t, width));
+    if (depth == 2) begin
+        let queue <- mkFIFOF;
+        return queue;
+    end
+    else begin
+        FIFOF#(t) front <- mkFIFOF;
+        FIFOF#(t) back <- mkRxParserQueue(depth - 2);
+        rule advance;
+            back.enq(front.first);
+            front.deq;
+        endrule
+        method notFull = front.notFull;
+        method notEmpty = back.notEmpty;
+        method first = back.first;
+        method enq = front.enq;
+        method deq = back.deq;
+        method Action clear;
+            front.clear;
+            back.clear;
+        endmethod
+    end
+endmodule
+
 // 单通道解码器模块：保存配置，建立输入帧队列、中间结果队列和各输出队列
 module mkRxFrameDecoder(RxFrameDecoderIfc);
     Reg#(RxNetworkConfig) cfg <- mkReg(unpack(0));
     FIFOF#(RxBufferedFrame) inQ <- mkFIFOF;
-    FIFOF#(RxDecodeResult) resultQ <- mkSizedFIFOF(rxParserQueueDepth);
+    FIFOF#(RxHeaderStage) headerQ <- mkFIFOF;
+    FIFOF#(RxGroupStage) groupQ <- mkFIFOF;
+    FIFOF#(RxTotalStage) totalQ <- mkFIFOF;
+    FIFOF#(RxFoldStage) foldQ <- mkFIFOF;
+    FIFOF#(RxDecodeResult) resultQ <- mkRxParserQueue(rxParserQueueDepth);
     FIFOF#(RxParsedPacket) packetQ <- mkFIFOF;
-    FIFOF#(RxTxFeedback) feedbackQ <- mkSizedFIFOF(rxParserQueueDepth);
-    FIFOF#(RxEcnEvent) ecnQ <- mkSizedFIFOF(rxParserQueueDepth);
-    FIFOF#(RxBufferRelease) releaseQ <- mkSizedFIFOF(rxParserQueueDepth);
-    FIFOF#(RxError) errorQ <- mkSizedFIFOF(rxParserQueueDepth);
+    FIFOF#(RxTxFeedback) feedbackQ <- mkRxParserQueue(rxParserQueueDepth);
+    FIFOF#(RxEcnEvent) ecnQ <- mkRxParserQueue(rxParserQueueDepth);
+    FIFOF#(RxBufferRelease) releaseQ <- mkRxParserQueue(rxParserQueueDepth);
+    FIFOF#(RxError) errorQ <- mkRxParserQueue(rxParserQueueDepth);
 
-    // 协议解析、合法性校验和分类：把原始帧变成结构化的解析结果，并标记类型
-    rule decode;
+    // S1：固定切片、网络配置校验和五个独立 17-bit pair sum。
+    // 配置只在此处采样，后续流水级不再读取 cfg。
+    rule extractHeader;
         let frame = inQ.first;
         let op = rxHeaderByte(frame, rxOpOffset);
         let qpn = rxHeaderBE24(frame, rxQpnOffset);
@@ -116,16 +187,10 @@ module mkRxFrameDecoder(RxFrameDecoderIfc);
             || op == zeroExtend(pack(OP_WRITE_ONLY));
         Bool last = op == zeroExtend(pack(OP_WRITE_LAST))
             || op == zeroExtend(pack(OP_WRITE_ONLY));
-        Bool writeOp = first || last || op == zeroExtend(pack(OP_WRITE_MIDDLE));
-        Bool ackOp = op == rxAckOpcode;
         Bit#(7) headerBytes = first ? rxFirstHeaderLength : rxContinuationHeaderLength;
         Bit#(16) ipBytes = rxHeaderBE16(frame, rxIpTotalLengthOffset);
-        Bit#(16) udpBytes = rxHeaderBE16(frame, rxUdpLengthOffset);
         Bit#(17) logicalWide = zeroExtend(ipBytes)
             + fromInteger(rxEthernetHeaderBytes);
-        Bit#(13) logicalBytes = truncate(logicalWide);
-        Bit#(13) payloadBytes = logicalWide >= zeroExtend(headerBytes)
-            ? logicalBytes - zeroExtend(headerBytes) : 0;
         Bool paddingZero = True;
         for (Integer i = rxContinuationHeaderBytes;
                 i < rxMinimumEthernetFrameBytes; i = i + 1) begin
@@ -134,64 +199,108 @@ module mkRxFrameDecoder(RxFrameDecoderIfc);
                     && rxHeaderByte(frame, i) != 0)
                 paddingZero = False;
         end
-        Bool physicalLengthOk = logicalWide == zeroExtend(frame.bytes)
-            || (logicalWide < fromInteger(rxMinimumEthernetFrameBytes)
-                && frame.bytes == fromInteger(rxMinimumEthernetFrameBytes)
-                && paddingZero);
-        Bit#(160) ipHeader = 0;
-        for (Integer i = 0; i < rxIpv4HeaderBytes; i = i + 1)
-            ipHeader[rxBitsPerByte * i + 7 : rxBitsPerByte * i]
-                = rxHeaderByte(frame, rxEthernetHeaderBytes + i);
-
-        Bool envelope = frame.bytes >= fromInteger(rxContinuationHeaderBytes)
-            && physicalLengthOk
-            && ipBytes >= rxMinimumIpv4PacketLength
-            && logicalWide <= rxMaxLogicalFrameLength
+        Bool baseOk = frame.bytes >= fromInteger(rxContinuationHeaderBytes)
             && rxHeaderBE48(frame, rxDestinationMacOffset) == cfg.localMac
             && rxHeaderBE48(frame, rxSourceMacOffset) == cfg.peerMac
             && rxHeaderBE16(frame, rxEtherTypeOffset) == rxIpv4EtherType
             && rxHeaderByte(frame, rxIpv4VersionOffset) == rxIpv4VersionIhl
             && (rxHeaderBE16(frame, rxIpFlagsOffset) & rxIpv4FlagsMask) == 0
             && rxHeaderByte(frame, rxIpProtocolOffset) == rxUdpProtocol
-            && ipv4Checksum(ipHeader) == 0
             && rxHeaderBE32(frame, rxIpSourceOffset) == cfg.peerIp
             && rxHeaderBE32(frame, rxIpDestinationOffset) == cfg.localIp
             && rxHeaderBE16(frame, rxUdpSourcePortOffset) == rxUdpSourcePort
             && rxHeaderBE16(frame, rxUdpDestinationPortOffset) == rxUdpDestinationPort
-            && udpBytes == ipBytes - fromInteger(rxIpv4HeaderBytes)
             && rxHeaderBE16(frame, rxUdpChecksumOffset) == rxUdpZeroChecksum
             && rxHeaderByte(frame, rxBthReservedByteOffset) == 0
             && rxHeaderBE16(frame, rxRethReservedWordOffset) == rxRethReservedWord
             && rxHeaderByte(frame, rxRethReservedByteOffset) == 0
             && rxHeaderByte(frame, rxRethReservedTailOffset) == 0;
-        Bool validWrite = writeOp && logicalWide >= zeroExtend(headerBytes)
-            && payloadBytes != 0 && payloadBytes <= rxMaxPayloadLength
-            && (!first || (rxHeaderBE32(frame, rxMessageBytesOffset) != 0
-                && rxHeaderBE32(frame, rxMessageBytesOffset) <= rxMaxMessageBytes));
-        Bool validAck = ackOp && logicalWide == rxAckLogicalLength;
-
-        let parsedPacket = RxParsedPacket{payloadTag:frame.tag,
+        Bit#(32) messageBytes = rxHeaderBE32(frame, rxMessageBytesOffset);
+        Vector#(5, Bit#(17)) pairs = newVector;
+        for (Integer i = 0; i < 5; i = i + 1) begin
+            Bit#(16) left = rxHeaderBE16(frame, rxEthernetHeaderBytes + 4 * i);
+            Bit#(16) right = rxHeaderBE16(frame, rxEthernetHeaderBytes + 4 * i + 2);
+            pairs[i] = zeroExtend(left) + zeroExtend(right);
+        end
+        let packet = RxParsedPacket{payloadTag:frame.tag,
             lane:frame.tag.lane, qpn:qpn, psn:psn, opcode:op, ecn:ecn,
-            payloadStart:headerBytes, payloadBytes:payloadBytes,
+            payloadStart:headerBytes, payloadBytes:0,
             remoteAddr:first ? rxHeaderBE64(frame, rxRemoteAddressOffset) : 0,
             rkey:first ? rxHeaderBE32(frame, rxRkeyOffset) : 0,
-            messageBytes:first ? truncate(rxHeaderBE32(frame, rxMessageBytesOffset)) : 0,
+            messageBytes:first ? truncate(messageBytes) : 0,
             first:first, last:last};
-        let feedbackEvent = RxTxFeedback{qpn:qpn, psn:psn,
-            aeth:rxHeaderBE32(frame, rxAethOffset)};
-        let ecnEvent = RxEcnEvent{lane:frame.tag.lane, qpn:qpn,
-            psn:psn, ecn:ecn};
-        let releaseEvent = RxBufferRelease{tag:frame.tag};
-        let errorEvent = RxError{qpn:qpn, psn:psn, code:RX_BAD_HEADER};
-        RxDecodeKind kind = RX_DECODE_ERROR;
-        if (envelope && validAck)
-            kind = ecn == 3 ? RX_DECODE_ACK_ECN : RX_DECODE_ACK;
-        else if (envelope && validWrite)
-            kind = ecn == 3 ? RX_DECODE_DATA_ECN : RX_DECODE_DATA;
-        resultQ.enq(RxDecodeResult{kind:kind, packet:parsedPacket,
-            feedback:feedbackEvent, ecn:ecnEvent, releaseEvent:releaseEvent,
-            error:errorEvent});
+        headerQ.enq(RxHeaderStage{packet:packet,
+            aeth:rxHeaderBE32(frame, rxAethOffset), baseOk:baseOk,
+            messageOk:!first || (messageBytes != 0 && messageBytes <= rxMaxMessageBytes),
+            writeOp:first || last || op == zeroExtend(pack(OP_WRITE_MIDDLE)),
+            ackOp:op == rxAckOpcode, paddingZero:paddingZero,
+            ipBytes:ipBytes, udpBytes:rxHeaderBE16(frame, rxUdpLengthOffset),
+            frameBytes:frame.bytes, logicalBytes:logicalWide, pairs:pairs});
         inQ.deq;
+    endrule
+
+    // S2：长度算术与分组求和；与最终 checksum fold/classification 隔离。
+    rule checkLengths;
+        let stage = headerQ.first;
+        let packet = stage.packet;
+        Bit#(13) logicalBytes = truncate(stage.logicalBytes);
+        Bool headerFits = stage.logicalBytes >= zeroExtend(packet.payloadStart);
+        Bit#(13) payloadBytes = headerFits
+            ? logicalBytes - zeroExtend(packet.payloadStart) : 0;
+        packet.payloadBytes = payloadBytes;
+        Bool physicalOk = stage.logicalBytes == zeroExtend(stage.frameBytes)
+            || (stage.logicalBytes < fromInteger(rxMinimumEthernetFrameBytes)
+                && stage.frameBytes == fromInteger(rxMinimumEthernetFrameBytes)
+                && stage.paddingZero);
+        let candidate = RxDecodeCandidate{packet:packet, aeth:stage.aeth,
+            envelope:stage.baseOk && physicalOk
+                && stage.ipBytes >= rxMinimumIpv4PacketLength
+                && stage.logicalBytes <= rxMaxLogicalFrameLength
+                && stage.udpBytes == stage.ipBytes - fromInteger(rxIpv4HeaderBytes),
+            validWrite:stage.writeOp && headerFits && payloadBytes != 0
+                && payloadBytes <= rxMaxPayloadLength && stage.messageOk,
+            validAck:stage.ackOp && stage.logicalBytes == rxAckLogicalLength};
+        groupQ.enq(RxGroupStage{candidate:candidate,
+            quad03:zeroExtend(stage.pairs[0]) + zeroExtend(stage.pairs[1]),
+            quad47:zeroExtend(stage.pairs[2]) + zeroExtend(stage.pairs[3]),
+            pair89:stage.pairs[4]});
+        headerQ.deq;
+    endrule
+
+    rule sumChecksum;
+        let stage = groupQ.first;
+        totalQ.enq(RxTotalStage{candidate:stage.candidate,
+            total:zeroExtend(stage.quad03) + zeroExtend(stage.quad47)
+                + zeroExtend(stage.pair89)});
+        groupQ.deq;
+    endrule
+
+    rule foldChecksum;
+        let stage = totalQ.first;
+        Bit#(17) folded = zeroExtend(stage.total[15:0])
+            + zeroExtend(stage.total[19:16]);
+        foldQ.enq(RxFoldStage{candidate:stage.candidate, folded:folded});
+        totalQ.deq;
+    endrule
+
+    rule classify;
+        let stage = foldQ.first;
+        let candidate = stage.candidate;
+        let packet = candidate.packet;
+        Bit#(17) folded = zeroExtend(stage.folded[15:0])
+            + zeroExtend(stage.folded[16]);
+        Bool envelope = candidate.envelope && folded[15:0] == 16'hffff;
+        RxDecodeKind kind = RX_DECODE_ERROR;
+        if (envelope && candidate.validAck)
+            kind = packet.ecn == 3 ? RX_DECODE_ACK_ECN : RX_DECODE_ACK;
+        else if (envelope && candidate.validWrite)
+            kind = packet.ecn == 3 ? RX_DECODE_DATA_ECN : RX_DECODE_DATA;
+        resultQ.enq(RxDecodeResult{kind:kind, packet:packet,
+            feedback:RxTxFeedback{qpn:packet.qpn, psn:packet.psn, aeth:candidate.aeth},
+            ecn:RxEcnEvent{lane:packet.lane, qpn:packet.qpn, psn:packet.psn, ecn:packet.ecn},
+            releaseEvent:RxBufferRelease{tag:packet.payloadTag},
+            error:RxError{qpn:packet.qpn, psn:packet.psn, code:RX_BAD_HEADER}});
+        foldQ.deq;
     endrule
 
     // 根据 resultQ.first.kind 把解码结果分发到不同输出队列
@@ -248,9 +357,9 @@ endinterface
 module mkRxPacketParser(RxPacketParserIfc);
     Vector#(RxLaneCount, RxFrameDecoderIfc) decoders <- replicateM(mkRxFrameDecoder); // 实例化四个解码器
     // 建立顶层反馈、ECN、错误队列，以及轮询游标
-    FIFOF#(RxTxFeedback) feedbackQ <- mkSizedFIFOF(rxParserTopQueueDepth);
-    FIFOF#(RxEcnEvent) ecnQ <- mkSizedFIFOF(rxParserTopQueueDepth);
-    FIFOF#(RxError) errorQ <- mkSizedFIFOF(rxParserTopQueueDepth);
+    FIFOF#(RxTxFeedback) feedbackQ <- mkRxParserQueue(rxParserTopQueueDepth);
+    FIFOF#(RxEcnEvent) ecnQ <- mkRxParserQueue(rxParserTopQueueDepth);
+    FIFOF#(RxError) errorQ <- mkRxParserQueue(rxParserTopQueueDepth);
     Reg#(RxLaneId) feedbackCursor <- mkReg(0);
     Reg#(RxLaneId) ecnCursor <- mkReg(0);
     Reg#(RxLaneId) errorCursor <- mkReg(0);

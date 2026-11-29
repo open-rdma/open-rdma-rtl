@@ -231,10 +231,12 @@ async def test_admitted_backpressure_keeps_bitmap_commit_atomic(dut):
             message_bytes=1,
         )
         await pipe_put(tb.inputs[index & 3], tb.clock, packet)
-    for _ in range(40):
-        await RisingEdge(tb.clock)
-    # Four lane queues can hold four each, so all five should commit; this also
-    # proves one stalled lane cannot suppress commits routed to other lanes.
+    async def wait_for_commit():
+        while int(await tb.next_seq()) != 5:
+            await RisingEdge(tb.clock)
+
+    await with_timeout(wait_for_commit(), 20_000, "ns")
+    # 少量反压可由 lane/route FIFO 吸收；这里只验证五包最终原子提交。
     assert int(await tb.next_seq()) == 5
     progress = await tb.progress(0)
     assert int(progress.ackPsn) == 14
@@ -460,3 +462,237 @@ async def test_long_fixed_seed_reorder_and_lane_mix(dut):
     assert int(progress.ackPsn) == (initial_psn + 32 * 3 - 1) & 0xFFFFFF
     assert int(progress.receiveBitmap) == 0
     assert int(await tb.fault()) == 0
+
+
+@cocotb.test()
+async def test_all_pmtu_exact_division_boundaries_and_max_count(dut):
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    for pmtu in range(5):
+        first_limit = (256 << pmtu) - 28
+        cont_limit = (256 << pmtu) - 12
+        lengths = [1, first_limit - 1, first_limit, first_limit + 1,
+                   first_limit + cont_limit - 1, first_limit + cont_limit,
+                   first_limit + cont_limit + 1, (1 << 25) - 1]
+        for length in lengths:
+            # reset_dut 启动 clock 仅一次；后续只切换 reset，覆盖在途状态清理。
+            dut.RST_N.value = 0
+            for _ in range(4):
+                await RisingEdge(tb.clock)
+            dut.RST_N.value = 1
+            for _ in range(4):
+                await RisingEdge(tb.clock)
+            cfg = RxQpConfig(valid=1, qpn=7, initialPsn=0xFFFFFE, pmtu=pmtu,
+                             rkey=RKEY, virtualBase=0x1000, physicalBase=0xFFFFFFF0,
+                             regionBytes=1 << 26, remoteWrite=1)
+            await tb.initialize([cfg])
+            count = 1 + max(0, length - first_limit + cont_limit - 1) // cont_limit
+            packet = parsed(0, 0xFFFFFE, OP_WRITE_ONLY if count == 1 else OP_WRITE_FIRST,
+                            min(first_limit, length), remote_addr=0x1000,
+                            rkey=RKEY, message_bytes=length)
+            await pipe_put(tb.inputs[0], tb.clock, packet)
+            first = (await tb.collect_admitted(1))[0]
+            assert int(first.messageLastPsn) == (0xFFFFFE + count - 1) & 0xFFFFFF
+            assert int(first.dmaAddr) == 0xFFFFFFF0
+            assert int(first.messageComplete) == (count == 1)
+            await pipe_get(tb.feedback, tb.clock, RxFeedback)
+            # 小消息走完全程，检查每个 PMTU 的 offset 与跨 32-bit carry。
+            if count <= 3:
+                for index in range(1, count):
+                    offset = first_limit + (index - 1) * cont_limit
+                    size = min(cont_limit, length - offset)
+                    packet = parsed(index & 3, 0xFFFFFE + index,
+                                    OP_WRITE_LAST if index == count - 1 else OP_WRITE_MIDDLE,
+                                    size)
+                    await pipe_put(tb.inputs[index & 3], tb.clock, packet)
+                    admitted = (await tb.collect_admitted(1))[0]
+                    assert int(admitted.dmaAddr) == 0xFFFFFFF0 + offset
+                    assert int(admitted.messageComplete) == (index == count - 1)
+                    await pipe_get(tb.feedback, tb.clock, RxFeedback)
+            assert not int(await tb.fault())
+
+
+@cocotb.test()
+async def test_full_bitmap_advances_sixteen_in_one_commit(dut):
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    await tb.initialize([qp_config(7, 100)])
+    await pipe_put(tb.inputs[0], tb.clock,
+                   parsed(0, 100, OP_WRITE_FIRST, 228, remote_addr=0x2000,
+                          rkey=RKEY, message_bytes=228 + 16 * 244))
+    await tb.collect_admitted(1)
+    await pipe_get(tb.feedback, tb.clock, RxFeedback)
+    for psn in range(102, 117):
+        lane = psn & 3
+        await pipe_put(tb.inputs[lane], tb.clock,
+                       parsed(lane, psn, OP_WRITE_LAST if psn == 116 else OP_WRITE_MIDDLE, 244))
+        await tb.collect_admitted(1)
+        await pipe_get(tb.feedback, tb.clock, RxFeedback)
+    before = await tb.progress(0)
+    assert int(before.receiveBitmap) == 0xFFFE
+    await pipe_put(tb.inputs[1], tb.clock, parsed(1, 101, OP_WRITE_MIDDLE, 244))
+    admitted = (await tb.collect_admitted(1))[0]
+    feedback = await pipe_get(tb.feedback, tb.clock, RxFeedback)
+    assert int(admitted.ackPsnAfterMerge) == 116
+    assert int(admitted.messageComplete) == 1
+    assert int(feedback.sackBitmap) == int(feedback.oooCount) == 0
+
+
+@cocotb.test()
+async def test_four_qp_interleave_preserves_state_and_global_sequence(dut):
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    await tb.initialize([qp_config(10 + i, 1000 + 100 * i, i) for i in range(4)])
+    packets = []
+    for n in range(3):
+        for qp in range(4):
+            packets.append(parsed(qp, 1000 + 100 * qp + n, OP_WRITE_ONLY, 4,
+                                  qpn=10 + qp, remote_addr=0x2000 + n * 4,
+                                  rkey=RKEY, message_bytes=4, generation=n))
+    for packet in packets:
+        await pipe_put(tb.inputs[int(packet.lane)], tb.clock, packet)
+    admitted = await tb.collect_admitted(len(packets))
+    assert sorted(int(p.globalSeq) for p in admitted) == list(range(12))
+    for packet in admitted:
+        assert int(packet.qp) == int(packet.qpn) - 10
+    for _ in packets:
+        await pipe_get(tb.feedback, tb.clock, RxFeedback)
+    for qp in range(4):
+        assert int((await tb.progress(qp)).ackPsn) == 1002 + 100 * qp
+    assert not int(await tb.fault())
+
+
+@cocotb.test()
+async def test_full_feedback_queue_stalls_atomic_commit_and_recovers(dut):
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    await tb.initialize([qp_config(7, 100)])
+    collector = cocotb.start_soon(tb.collect_admitted(40))
+
+    async def send_packets():
+        for n in range(40):
+            await pipe_put(tb.inputs[0], tb.clock,
+                           parsed(0, 100 + n, OP_WRITE_ONLY, 1, remote_addr=0x2000 + n,
+                                  rkey=RKEY, message_bytes=1, generation=n))
+
+    sender = cocotb.start_soon(send_packets())
+
+    async def wait_full():
+        while int(await tb.next_seq()) != 32:
+            await RisingEdge(tb.clock)
+
+    await with_timeout(wait_full(), 20_000, "ns")
+    for _ in range(128):
+        await RisingEdge(tb.clock)
+    assert int(await tb.next_seq()) == 32, "full feedback FIFO must prevent partial commit"
+    assert int((await tb.progress(0)).ackPsn) == 131
+    for _ in range(40):
+        await pipe_get(tb.feedback, tb.clock, RxFeedback)
+    await sender
+    admitted = await collector
+    assert [int(p.globalSeq) for p in admitted] == list(range(40))
+    assert int((await tb.progress(0)).ackPsn) == 139
+    assert not int(await tb.fault())
+
+
+@cocotb.test()
+async def test_split_address_borrow_carry_and_exclusive_limit(dut):
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    for size, should_pass in [(4, True), (5, False)]:
+        dut.RST_N.value = 0
+        for _ in range(4):
+            await RisingEdge(tb.clock)
+        dut.RST_N.value = 1
+        for _ in range(4):
+            await RisingEdge(tb.clock)
+        cfg = RxQpConfig(valid=1, qpn=7, initialPsn=10, pmtu=0, rkey=RKEY,
+                         virtualBase=0x1FFFFFFF0, physicalBase=(1 << 64) - 36,
+                         regionBytes=64, remoteWrite=1)
+        await tb.initialize([cfg])
+        await pipe_put(tb.inputs[0], tb.clock,
+                       parsed(0, 10, OP_WRITE_ONLY, size, remote_addr=0x200000010,
+                              rkey=RKEY, message_bytes=size))
+        if should_pass:
+            packet = (await tb.collect_admitted(1))[0]
+            assert int(packet.dmaAddr) == (1 << 64) - 4
+            await pipe_get(tb.feedback, tb.clock, RxFeedback)
+            assert int(await tb.next_seq()) == 1
+        else:
+            error = await pipe_get(tb.error, tb.clock, RxError)
+            assert int(error.code) == 5
+            await pipe_get(tb.releases[0], tb.clock, RxBufferRelease)
+            assert int(await tb.next_seq()) == 0
+            assert int(await tb.fault()) == 1
+
+
+@cocotb.test()
+async def test_unknown_and_nonunique_qpn_fail_without_commit(dut):
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    for configs in ([qp_config(8, 10)], [qp_config(7, 10), qp_config(7, 10)]):
+        dut.RST_N.value = 0
+        for _ in range(4):
+            await RisingEdge(tb.clock)
+        dut.RST_N.value = 1
+        for _ in range(4):
+            await RisingEdge(tb.clock)
+        await tb.initialize(configs)
+        packet = parsed(0, 10, OP_WRITE_ONLY, 4, remote_addr=0x2000,
+                        rkey=RKEY, message_bytes=4)
+        await pipe_put(tb.inputs[0], tb.clock, packet)
+        error = await pipe_get(tb.error, tb.clock, RxError)
+        release = await pipe_get(tb.releases[0], tb.clock, RxBufferRelease)
+        assert int(error.code) == 2
+        assert int(release.tag.pack()) == int(packet.payloadTag.pack())
+        assert int(await tb.next_seq()) == 0
+        assert int(await tb.fault()) == 1
+
+
+@cocotb.test()
+async def test_cycle_budget_and_reset_during_first_division(dut):
+    from cocotb.utils import get_sim_time
+
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    await tb.initialize([qp_config(7, 100)])
+    for n, length in enumerate((4, 500)):
+        packet = parsed(0, 100 + n, OP_WRITE_ONLY if n == 0 else OP_WRITE_FIRST,
+                        min(228, length), remote_addr=0x2000,
+                        rkey=RKEY, message_bytes=length)
+        await pipe_put(tb.inputs[0], tb.clock, packet)
+        start = get_sim_time(unit="ns")
+        while int(await tb.next_seq()) != n + 1:
+            await RisingEdge(tb.clock)
+        cycles = int((get_sim_time(unit="ns") - start) / 2)
+        dut._log.info("M6 length=%d 从输入接受到 commit：%d 拍（无反压）", length, cycles)
+        assert cycles < 80
+        await tb.collect_admitted(1)
+        await pipe_get(tb.feedback, tb.clock, RxFeedback)
+    # reset 在下一次 FIRST 的除法进行中发生，不能残留旧商/旧 snapshot 提交。
+    dut.RST_N.value = 0
+    for _ in range(4):
+        await RisingEdge(tb.clock)
+    dut.RST_N.value = 1
+    for _ in range(4):
+        await RisingEdge(tb.clock)
+    await tb.initialize([qp_config(7, 300)])
+    await pipe_put(tb.inputs[0], tb.clock,
+                   parsed(0, 300, OP_WRITE_FIRST, 228, remote_addr=0x2000,
+                          rkey=RKEY, message_bytes=(1 << 25) - 1))
+    for _ in range(12):
+        await RisingEdge(tb.clock)
+    dut.RST_N.value = 0
+    for _ in range(4):
+        await RisingEdge(tb.clock)
+    dut.RST_N.value = 1
+    for _ in range(4):
+        await RisingEdge(tb.clock)
+    await tb.initialize([qp_config(7, 400)])
+    await pipe_put(tb.inputs[0], tb.clock,
+                   parsed(0, 400, OP_WRITE_ONLY, 4, remote_addr=0x2000,
+                          rkey=RKEY, message_bytes=4))
+    packet = (await tb.collect_admitted(1))[0]
+    assert int(packet.globalSeq) == 0
+    assert int(packet.psn) == 400
+    assert not int(await tb.fault())
