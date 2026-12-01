@@ -17,10 +17,16 @@ def main() -> None:
     parser.add_argument("--reference-tools", type=Path, required=True)
     parser.add_argument("--bdir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--top", choices=("mkRxPacketBufferQuartus", "mkRxPacketBufferBenchmark"),
+                        default="mkRxPacketBufferQuartus")
+    parser.add_argument("--fifo-logic", action="store_true",
+                        help="Map shallow SizedFIFO arrays to logic in this private bundle only")
     args = parser.parse_args()
     tools = args.reference_tools.resolve()
     helpers = runpy.run_path(str(tools / "export_quartus_rtl.py"))
-    top = "mkRxPacketBufferQuartus"
+    top = args.top
+    benchmark = top == "mkRxPacketBufferBenchmark"
+    quartus_top = "m4_core_benchmark" if benchmark else top
     sources = helpers["collect_sources"](
         helpers["executable_path"](args.bsc), tools / "listVlogFiles.tcl",
         args.bdir.resolve(), args.bdir.resolve(), top,
@@ -40,8 +46,12 @@ def main() -> None:
     text = by_name[f"{top}.v"].read_text()
     ports = re.findall(r"^\s*(input|output)\s+(?:\[(\d+)\s*:\s*(\d+)\]\s*)?(\w+)\s*;", text, re.M)
     pin_count = sum(abs(int(msb) - int(lsb)) + 1 if msb else 1 for _, msb, lsb, _ in ports)
-    if not ports or pin_count >= 100:
-        raise RuntimeError(f"低引脚顶层端口检查失败: {pin_count}")
+    if not ports or (not benchmark and pin_count >= 100):
+        raise RuntimeError(f"顶层端口检查失败: {pin_count}")
+    if benchmark:
+        for lane in range(4):
+            if not any(name.startswith(f"lane{lane}In_") for _, _, _, name in ports):
+                raise RuntimeError(f"Missing benchmark lane {lane}")
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists() and not (output / "manifest.json").is_file():
@@ -52,7 +62,34 @@ def main() -> None:
         rtl.mkdir(parents=True)
         for name, source in sorted(by_name.items()):
             shutil.copy2(source, rtl / name)
+        if args.fifo_logic:
+            fifo = rtl / "SizedFIFO.v"
+            contents, count = re.subn(
+                r"(?m)^(\s*)(reg\s+\[p1width\s*-\s*1\s*:\s*0\]\s+arr\[)",
+                r'\1(* ramstyle = "logic" *) \2', fifo.read_text(),
+            )
+            if count != 1:
+                raise RuntimeError("Unrecognized SizedFIFO array declaration")
+            fifo.write_text(contents)
         names = sorted(by_name)
+        if benchmark:
+            declarations = []
+            for direction, msb, lsb, name in ports:
+                width = f"[{msb}:{lsb}] " if msb else ""
+                declarations.append(f"    {direction} {width}{name};")
+            connections = ",\n".join(
+                f"        .{name}({'reset_n_q' if name == 'RST_N' else name})"
+                for _, _, _, name in ports
+            )
+            wrapper = (
+                f"module {quartus_top}(" + ", ".join(p[3] for p in ports) + ");\n"
+                + "\n".join(declarations)
+                + '\n    (* preserve *) reg reset_n_q;\n'
+                + "    always @(posedge CLK) reset_n_q <= RST_N;\n"
+                + f"    {top} dut(\n{connections}\n    );\nendmodule\n"
+            )
+            (rtl / f"{quartus_top}.v").write_text(wrapper, encoding="ascii")
+            names.append(f"{quartus_top}.v")
         (staging / "m4.f").write_text("".join(f"rtl/{name}\n" for name in names), encoding="ascii")
         qip = "# M4 完整 RTL；相对于此 QIP 定位，不依赖 BSC 安装路径。\n"
         qip += "".join(
@@ -61,7 +98,9 @@ def main() -> None:
         )
         (staging / "m4.qip").write_text(qip, encoding="utf-8")
         (staging / "manifest.json").write_text(json.dumps({
-            "top": top, "external_port_bits": pin_count, "rtl": names,
+            "top": quartus_top, "bsv_top": top,
+            "benchmark": benchmark, "fifo_logic": args.fifo_logic,
+            "external_port_bits": pin_count, "rtl": names,
             "ram": "8 x 1040 x 256 bit, synchronous, latency=2",
         }, indent=2) + "\n", encoding="ascii")
         if output.exists():

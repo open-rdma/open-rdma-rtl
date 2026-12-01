@@ -45,3 +45,24 @@ production-verilog: preflight
 	$(BSC) $(BSC_FLAGS) -elab -verilog -remove-dollar -p $(BSC_PATH_rx_top) \
 		-bdir $(PRODUCTION_DIR) -vdir $(PRODUCTION_DIR) -info-dir $(PRODUCTION_DIR) \
 		-g $(PRODUCTION_TOP) $(PRODUCTION_FILE)
+
+# Each timing iteration uses a fresh project and the exact exported production RTL.
+.PHONY: test-error-arbiter
+test-error-arbiter: preflight
+	mkdir -p build/error-arbiter
+	$(BSC) $(BSC_FLAGS) -sim -p $(BSC_PATH_rx_top) -bdir build/error-arbiter \
+		-simdir build/error-arbiter -info-dir build/error-arbiter \
+		-g mkTestRxErrorArbiter tb/TestRxErrorArbiter.bsv
+	$(BSC) -sim -p $(BSC_PATH_rx_top) -bdir build/error-arbiter \
+		-simdir build/error-arbiter -e mkTestRxErrorArbiter -o build/error-arbiter/test-error-arbiter
+	build/error-arbiter/test-error-arbiter
+
+QUARTUS_FAMILY ?=
+QUARTUS_DEVICE ?=
+TIMING_RUN_ROOT ?= $(CURDIR)/build/timing-iterations
+.PHONY: timing-iteration
+timing-iteration:
+	@test -n "$(QUARTUS_FAMILY)" -a -n "$(QUARTUS_DEVICE)" || \
+		{ printf '%s\n' 'Set QUARTUS_FAMILY and the complete QUARTUS_DEVICE explicitly'; exit 2; }
+	$(PYTHON) tools/timing_iteration.py --family "$(QUARTUS_FAMILY)" \
+		--device "$(QUARTUS_DEVICE)" --bsc "$(BSC)" --run-root "$(TIMING_RUN_ROOT)"

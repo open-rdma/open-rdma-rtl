@@ -17,6 +17,7 @@ PRIMITIVES = (
     "SizedFIFO.v",
     "RevertReg.v",
     "RegFile.v",
+    "BRAM1.v",
     "BRAM2.v",
 )
 

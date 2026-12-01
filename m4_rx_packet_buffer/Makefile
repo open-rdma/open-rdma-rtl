@@ -6,6 +6,8 @@ TOP_core := mkTestRxPacketBuffer
 TOP_FILE_core := tb/TestRxPacketBuffer.bsv
 TOP_quartus := mkRxPacketBufferQuartus
 TOP_FILE_quartus := src/RxPacketBufferQuartus.bsv
+TOP_benchmark := mkRxPacketBufferBenchmark
+TOP_FILE_benchmark := src/RxPacketBufferBenchmark.bsv
 TOP := $(TOP_$(TARGET))
 TOP_FILE := $(TOP_FILE_$(TARGET))
 BUILD_DIR := build/$(TARGET)
@@ -15,7 +17,7 @@ SIM_TARGET := $(TARGET)
 CLEAN_DIRS := build
 DEFINE_STANDARD_TESTS := 0
 ifeq ($(strip $(TOP)),)
-$(error 不支持 TARGET '$(TARGET)'；可用值：core quartus)
+$(error 不支持 TARGET '$(TARGET)'；可用值：core quartus benchmark)
 endif
 
 include $(SHARED_MAKE_DIR)/bsv-cocotb.mk
@@ -90,3 +92,44 @@ quartus-compile: check-device quartus-rtl
 
 test-quartus:
 	$(MAKE) test TARGET=quartus SIM=$(SIM) PYTHON=$(PYTHON) BSC=$(BSC)
+
+BENCHMARK_EXPORT_DIR ?= build/benchmark-export
+BENCHMARK_BUNDLE_DIR ?= build/benchmark-rtl
+BENCHMARK_RUN_ROOT ?= build/timing-iterations
+
+.PHONY: benchmark-rtl check-benchmark-rtl test-benchmark-rtl timing-iteration
+benchmark-rtl: preflight
+	mkdir -p $(BENCHMARK_EXPORT_DIR)
+	$(BSC) $(BSC_FLAGS) -elab -verilog -remove-dollar -p $(BSC_PATH) \
+		-bdir $(BENCHMARK_EXPORT_DIR) -vdir $(BENCHMARK_EXPORT_DIR) -info-dir $(BENCHMARK_EXPORT_DIR) \
+		-g mkRxPacketBufferBenchmark src/RxPacketBufferBenchmark.bsv
+	$(PYTHON) tools/export_rtl.py --bsc $(BSC) --reference-tools $(M1_DIR)/tools \
+		--bdir $(BENCHMARK_EXPORT_DIR) --output $(BENCHMARK_BUNDLE_DIR) \
+		--top mkRxPacketBufferBenchmark --fifo-logic
+
+check-benchmark-rtl: benchmark-rtl
+	mkdir -p build/benchmark-check
+	cd $(BENCHMARK_BUNDLE_DIR) && $(IVERILOG) -g2012 -s m4_core_benchmark \
+		-o $(abspath build/benchmark-check/m4.vvp) -f m4.f
+	cd $(BENCHMARK_BUNDLE_DIR) && $(VERILATOR) --lint-only --Wno-fatal \
+		--top-module m4_core_benchmark -f m4.f
+
+test-benchmark-rtl: benchmark-rtl
+	SIM=$(SIM) BSC=$(BSC) PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
+		$(PYTHON) -m openrdma_flow_tb.sim.runner --project-root $(CURDIR) \
+		--config $(SIM_CONFIG) --target benchmark_rtl --suite short
+	$(PYTHON) -c 'import xml.etree.ElementTree as E; r=E.parse("build/benchmark-rtl-test/$(SIM)/results-benchmark_rtl-short.xml").getroot(); assert len(r.findall(".//testcase")) == 10 and not r.findall(".//failure") and not r.findall(".//error") and not r.findall(".//skipped")'
+
+.PHONY: test-slot-allocator
+test-slot-allocator: preflight
+	mkdir -p build/slot-allocator
+	$(BSC) $(BSC_FLAGS) -sim -p $(BSC_PATH) -bdir build/slot-allocator \
+		-simdir build/slot-allocator -info-dir build/slot-allocator \
+		-g mkTestRxSlotAllocator tb/TestRxSlotAllocator.bsv
+	$(BSC) -sim -p $(BSC_PATH) -bdir build/slot-allocator -simdir build/slot-allocator \
+		-e mkTestRxSlotAllocator -o build/slot-allocator/test-slot-allocator
+	build/slot-allocator/test-slot-allocator
+
+timing-iteration: check-device
+	$(PYTHON) tools/timing_iteration.py --family "$(QUARTUS_FAMILY)" \
+		--device "$(QUARTUS_DEVICE)" --run-root "$(BENCHMARK_RUN_ROOT)"

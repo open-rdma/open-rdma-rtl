@@ -4,7 +4,28 @@
 
 本模块仍实现 4 lane、4 QP、16-bit receive window，生产接口 `RxRqBitmapManagerIfc` 不变；新增的 `mkRxRqQuartusTop` 只用于独立综合和窄口功能测试，不替代 M5→M6→M7 的生产连接。
 
-**当前做的是面向 2.5 ns 目标的结构优化，不是已取得目标 FPGA 的 400 MHz 时序签核。** 尚未指定用户实际 DEVICE、速度等级和板级约束，不能给出该器件的 Fmax、post-fit Slack 或物理引脚通过结论。BSV 编译、Verilog 仿真和 Analysis & Synthesis 均不能替代 post-fit TimeQuest。
+实际验证器件为 **Agilex 7 / AGIB027R29A1E2VC**，工具为 Quartus Prime Pro 25.1。BSV 编译、Verilog 仿真和 Analysis & Synthesis 均不能替代完整布局布线后的 TimeQuest。virtual pin 工程不是板级引脚、I/O 或复位签核。
+
+### 2026-11-30 实测结果：400 MHz 核心时序通过
+
+最终可复现轮次：`build/timing-iterations/20261130-140350-c07665/`，`result.json` 为 `state=passed`、`passed=true`，自动化退出码 0；该轮包含全部 41 项功能测试及 RAM 映射机器门禁。前一达标轮次 `20261130-133922-dfc2d6` 的物理结果也一致。Quartus 版本为 25.1.0 Build 129、Patches 0.36 SC Pro Edition；seed=1，单时钟 `m6_clk=2.500 ns`。
+
+| Operating corner | Setup slack (ns) | Hold slack (ns) | Fmax / Restricted Fmax (MHz) |
+|---|---:|---:|---:|
+| Slow vid2 100C | +0.059 | +0.053 | 409.67 / 409.67 |
+| Slow vid2b 100C | +0.064 | +0.057 | 410.51 / 410.51 |
+| Fast vid2a 0C | +0.673 | +0.010 | 547.35 / 547.35 |
+| Fast vid2a 100C | +0.534 | +0.015 | 508.65 / 508.65 |
+| Fast vid2 100C | +0.524 | +0.014 | 506.07 / 506.07 |
+
+- 全部内部路径及 M6 核心内部路径通过；setup/hold TNS=0，最小脉宽最差 slack=+0.648 ns，所有 `check_timing` 计数及 unconstrained setup/hold 计数均为 0。外部异步复位被豁免，因此 recovery/removal 无路径，不将 N/A 说成板级复位已通过。
+- 功能门禁已扩展为 **41/41**：Verilator 5.048 和 Icarus 12.0 各自 16 项原生 long + 3 项窄口；实际导出的 Quartus RAM RTL 另外使用 Altera `altera_mf.v` 模型执行 3 项窄口测试。新增用例真正写入、扫描回灌 pending packet，并验证同 PSN FIRST 替换、payload tag 和复位后旧 RAM 内容屏蔽。均无失败或跳过。
+- Fitter：8,713 ALM、18,130 dedicated registers、39,048 block memory bits、88 个 RAM blocks（含 MLAB）、0 DSP。pendingPackets 的逻辑大小为 64×217 bit，Fitter 实际使用 **6 个 M20K**；未使用的 10-bit 字段被优化后实际数据宽度为 207 bit。
+- **通过范围为 `TIMING_SCOPE=core`，不是原有 virtual I/O 预算或实板签核。** 全部内部寄存器路径（包括窄口适配器）均按 2.5 ns 检查；人工 virtual 输入/输出边界排除在该范围外。原始 standalone 基线失败结果保留在 `build/baseline-result.json`：含 virtual I/O 时最差 224.57 MHz / -1.953 ns，核心内部 -0.822 ns。不能把两种范围混为同一指标。
+- 裕量最小仅 **59 ps**，更换 seed、工具版本、集成连接或增加约束后必须重新编译。这里的 400 MHz 是 post-fit 静态时序满足，不是已在板上测得 400 MHz。
+- 尚未提供板级 pinout、电压/I/O 标准及 VID PMBus 配置；保留 clock pin、Reset Release IP 和 VID 电源管理告警，不声称下载文件或板级启动已验证。Quartus 还提示 Agilex 7 clock uncertainty 特征为 preliminary，报告中的 Device Status 亦为 Preliminary。
+- 厂商功能模型来自安装目录 `ip/altera/subsystems/hssi_ss/example_project/common_f/altera_mf.v`，路径及 SHA-256 记录在 `result.json`。该模型对旧默认 family 的写周期 `OLD_DATA` 给出告警；本模块不消费写周期输出，只消费显式读请求后一拍的数据，实际导出 RTL 的用例已验证该读写时序。
+
 
 所有新增源码、测试、约束和导出工具都在本模块目录；公共类型、PSN helpers、Python model 和 runner 继续使用根级 `shared/`，没有另建公共源码副本。
 
@@ -19,7 +40,7 @@
 | 多条串联 65/66-bit 地址加减 | 低 32-bit 和高字先并行计算，再用独立一拍传播 carry/borrow；范围比较与提交分离 |
 | 16 次条件移位和 ACK 加一 | 四组 nibble 的连续 1 编码、平衡 popcount；独立一拍 normalize，并且只加一次 ACK |
 | 同一个大 rule 依赖多个输出 FIFO | 按 disposition 分开 commit，只依赖实际输出；state/globalSeq/相关输出仍原子提交 |
-| pending memory 组合读后继续判定/反馈 | 读出、判定、提交分拍，且占用同一个事务槽 |
+| pending memory 宽异步选择网络 | pendingPackets 改为单端口同步 BRAM；已有 LOAD→CLASSIFY / SELECT→CHECK 周期承接一拍读延迟，扫描包独立寄存 |
 
 PMTU code 0–4 全部保留。MTU 为 256/512/1024/2048/4096，但 FIRST payload 为 MTU−28、CONT 为 MTU−12；**CONT 容量不是 2 的幂，不能把包数除法近似改成移位。** 非法配置及零长度的旧分类优先级也不在本次顺手更改。
 
@@ -29,14 +50,35 @@ PMTU code 0–4 全部保留。MTU 为 256/512/1024/2048/4096，但 FIRST payloa
 
 pending age 仍按访问次数增加，不是 wall-clock timeout。扫描现在每项有三个阶段，不能把原来的超时数值当作固定纳秒数。入口合并仅在事务空闲时进行，保留已取出包留下的 ingress 槽供 pending requeue，避免满 ingress 与 pending 扫描互相等待。
 
-`pendingPackets` 仍为 `RegFile` 异步读取加输出寄存器，**不声称已映射为同步 BRAM**；资源和 RAM 推导以 Quartus 报告为准。也保留原有 route FIFO 的 head-of-line blocking 边界。
+`pendingPackets` 使用 `BRAMCore.mkBRAMCore1(64, False)`，一拍同步读取：候选 LOAD 发请求、CLASSIFY 捕获；扫描 SELECT 发请求、CHECK 判定并保存扫描包。全局仅一个事务拥有此单端口，pending valid bitmap 负责屏蔽未初始化存储及复位前的旧内容。写周期不消费 RAM 输出。Quartus 导出使用 BSC 的 `Verilog.Quartus/BRAM1.v`（固定高 clock-enable 的 BYPASS 等效替换为 NORMAL），而非未正确推导为块 RAM 的通用实现；最终 Fitter 确认 6 个 M20K。`pendingAge` 仍为小型 RegFile。保留原有 route FIFO 的 head-of-line blocking 边界。
 
-## 1. 先跑功能验证
+## 1. 可复现的自动化时序迭代
+
+仿照 M4 的 `timing-iteration`，一轮执行 **双仿真器 long 功能测试、窄口测试、RTL 导出、使用厂商模型验证实际导出 RTL、完整 Quartus 编译、所有 operating corner 的 post-fit STA 和机器判定**：
+
+```bash
+# 在仓库根目录执行；其它机器用自己的 BSC / cocotb 2 / Verilator 5 路径。
+export PATH=/home/ziheng/.local/opt/rdma-sim/bin:/home/ziheng/.local/opt/rdma-bsc-2025.01.1.Ap8SSv/bsc-2025.01.1-ubuntu-22.04/bin:$PATH
+make -C m6_rx_rq_bitmap timing-iteration \
+  PYTHON=/home/ziheng/.local/opt/rdma-sim/bin/python \
+  QUARTUS_FAMILY='Agilex 7' QUARTUS_DEVICE=AGIB027R29A1E2VC
+```
+
+- 默认 `TIMING_SCOPE=core`：同 M4 核心评估方法，只对人工 virtual 输入/输出端点设置例外；**包括窄口适配器在内的全部内部寄存器路径均无豁免**，时钟仍为 2.500 ns。没有板级接口定义时，不让 virtual 端口的人为时钟插入延迟成为核心 Fmax 的签核条件。
+- `TIMING_SCOPE=standalone`：保留原有 0.500 ns max / 0 ns min 的 virtual I/O 预算，并且仅豁免外部异步复位；该范围与 core 分开判定，不能混用结论。两者均不是板级签核。
+- 每轮保存到 `build/timing-iterations/<timestamp>-<id>/`：`source/`、`source_hashes.json`、`changes.patch`、功能 XML/日志、`rtl/`、完整 Quartus `project/`、最终 `result.json`。m6/shared 源码在一轮中发生变化则拒绝旧结果；模块锁阻止同时启动两个自动化迭代。其它模块可以独立运行。
+- 验收同时要求：指定器件 Fitter 成功、pending packet 实际映射为完整 64×217 的 M20K 存储、确切 2.5 ns 单时钟、全部可用 corner 的 setup/hold/recovery/removal 无负 slack、普通及 Restricted Fmax 均不低于 400 MHz、最小脉宽通过、约束检查及未约束路径计数为零。setup/hold 无路径、报告不完整、测试缺失/跳过均不能判通过。
+- 程序退出码：`0=passed`、`2=timing_failed`、`1=flow_failed`；上层 Make 对失败返回非零。单轮脚本不自动盲改 RTL，需按其 startpoint/endpoint/full-path 修复后再次运行，而非随机改约束。
+- 可用 `QUARTUS_SEED`、`TIMING_RUN_ROOT` 调整布局 seed 和结果根目录。Quartus 并行度固定为 4，避免多模块同时运行时独占全部 CPU。
+- `make -C m6_rx_rq_bitmap test-timing-tools PYTHON=...` 运行判定器的 17 项单元测试；合成报告 fixture 仅用于验证解析器的拒绝逻辑，不是物理达标证据。
+- 若本机 Altera 仿真模型不在自动探测位置，可在模块目录直接运行 `python tools/timing_iteration.py --family 'Agilex 7' --device AGIB027R29A1E2VC --altera-mf /path/to/altera_mf.v`。该模型不提交进源码；每轮保存使用的副本和 SHA-256。
+
+## 2. 单独跑功能验证
 
 在 `OpenRDMA-flow/` 执行：
 
 ```bash
-PY=/home/mmhh/miniconda3/envs/cocotb2/bin/python
+PY=/home/ziheng/.local/opt/rdma-sim/bin/python
 make -C m6_rx_rq_bitmap test PYTHON="$PY"
 make -C m6_rx_rq_bitmap test-long PYTHON="$PY"
 make -C m6_rx_rq_bitmap test-quartus PYTHON="$PY"
@@ -49,12 +91,12 @@ make -C m6_rx_rq_bitmap test-quartus SIM=icarus PYTHON="$PY"
 
 模块 Makefile 额外检查 cocotb XML：即使当前 runner 在 case 失败时返回零退出码，`test*` 仍会失败。没有新增 M6 `test-negative` target；错误输入场景在普通测试内。
 
-## 2. 导出 Quartus Verilog 包
+## 3. 导出 Quartus Verilog 包
 
 ```bash
 # 仍在 OpenRDMA-flow/
 make -C m6_rx_rq_bitmap quartus-verilog \
-  PYTHON=/home/mmhh/miniconda3/envs/cocotb2/bin/python
+  PYTHON=/home/ziheng/.local/opt/rdma-sim/bin/python
 ```
 
 输出目录：`m6_rx_rq_bitmap/build/quartus/`
@@ -74,16 +116,16 @@ build/quartus/
 
 正常生产接口的宽口 Verilog 仍可通过 `make -C m6_rx_rq_bitmap verilog PYTHON=...` 生成，顶层为 `mkTestRxRqBitmap`；这只用于原生接口仿真或内部连接，不是本次低引脚独立评估入口。
 
-## 3. Quartus 完整 fit + STA
+## 4. Quartus 完整 fit + STA
 
 必须填入你实际使用的完整器件型号（包含 package/速度等级）及 FAMILY，脚本没有默认冒认某块板卡：
 
 ```bash
-# 替换这两个值，FAMILY 示例名称为 Agilex 7，必须与你的器件相符。
-DEVICE='你的完整FPGA型号'
-FAMILY='你的器件系列'
+# 本次验证使用的完整器件型号。
+DEVICE='AGIB027R29A1E2VC'
+FAMILY='Agilex 7'
 make -C m6_rx_rq_bitmap quartus-fit \
-  PYTHON=/home/mmhh/miniconda3/envs/cocotb2/bin/python \
+  PYTHON=/home/ziheng/.local/opt/rdma-sim/bin/python \
   QUARTUS_DEVICE="$DEVICE" QUARTUS_FAMILY="$FAMILY"
 ```
 
@@ -114,14 +156,15 @@ quartus_sh -t run_quartus.tcl "$DEVICE" "$FAMILY" virtual
 
 1. `m6_400mhz.fit.summary` / Fitter Resource Usage：Fitter 成功、I/O 数量合理、资源没有溢出。
 2. `m6_400mhz.sta.rpt`：时钟确实为 2.500 ns；setup/hold 及相关 recovery/removal 均无未解释违例。
-3. `m6_corner*_setup.rpt`、`*_hold.rpt`、`*_recovery.rpt`、`*_removal.rpt`：所有可用 operating corner 的最差 20 条路径。脚本发现负 slack 或 setup/hold 无路径会返回失败。
-4. `m6_corner*_fmax.rpt`：Fmax 作为辅助信息；**不能只看某个 corner 的 Fmax ≥400 MHz 就宣布全部通过**。
-5. `m6_unconstrained.rpt`、`m6_check_timing.rpt`：人工审阅，不应有未解释的核心时钟/数据路径缺失约束。常量端口、显式豁免的 reset 要与真实数据路径区分。
-6. Technology Map / Resource Utilization：确认 QP state、pending storage、divider 和核心未被意外裁剪；窄口是外部可编程且所有输出可观察，不使用固定自激励替代真正 M6。
+3. `m6_corner*_{all,internal,core_internal}_{setup,hold,recovery,removal}.rpt`：每个可用 corner、全部路径/全部内部路径/M6 核心内部路径各自的最差 30 条路径。脚本发现负 slack 或 setup/hold 无路径会返回失败。
+4. `m6_corner*_fmax.rpt`、`m6_corner*_min_pulse_width.rpt`：Fmax、Restricted Fmax 和最小脉宽均检查，不能只看某个 corner。
+5. `m6_unconstrained.rpt`、`m6_check_timing.rpt`：不应有未解释的核心时钟/数据路径缺失约束。常量端口、显式豁免的 reset 要与真实数据路径区分；自动化检查所有计数均为零。
+6. `m6_summary.tsv`、`m6_complete.tsv`：机器可读最差路径表和全部 corner 报告完成标记；缺少标记或任何 corner/check 都不能判通过。
+7. Technology Map / Resource Utilization：确认 QP state、pending storage、divider 和核心未被意外裁剪；窄口是外部可编程且所有输出可观察，不使用固定自激励替代真正 M6。
 
 如果仍有负 Slack，保留相应 corner 的 Startpoint、Endpoint、完整 data/clock path、slack、device 和 Quartus 版本；应根据实际 register-to-register 路径继续分段，而非放宽核心约束。
 
-## 4. 保留的窄测试端口
+## 5. 保留的窄测试端口
 
 顶层共 **72 个 I/O bit**（含 CLK、RST_N 和握手），没有把完整 cfg/packet 结构体暴露成物理引脚。
 

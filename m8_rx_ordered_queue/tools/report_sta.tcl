@@ -1,54 +1,71 @@
-# 在 full compile 后运行：quartus_sta -t tools/report_sta.tcl work virtual|physical
+# Post-fit, all-corner timing reports. External tester I/O is not board sign-off.
 package require ::quartus::project
 package require ::quartus::sta
-if {$argc != 2} { error "用法: report_sta.tcl work virtual|physical" }
+if {$argc != 2} { error "Usage: report_sta.tcl work virtual|physical" }
 lassign $argv work mode
-if {$mode ni {virtual physical}} { error "无效模式" }
+if {$mode ni {virtual physical}} { error "Invalid mode" }
 cd [file normalize $work]
+set out reports
+if {[file exists $out]} { error "Refusing to overwrite existing reports: $out" }
+file mkdir $out
 project_open m8
 create_timing_netlist
 read_sdc
 update_timing_netlist
-file mkdir reports
-report_clocks -file reports/clocks.rpt
-report_ucp -file reports/unconstrained.rpt
-check_timing -file reports/check_timing.rpt
-foreach kind {setup hold recovery removal} {
-    report_timing -$kind -npaths 20 -detail full_path -file reports/$kind.rpt
-}
-
-# 仅评估真实存在的核心寄存器间路径；空集合不能误报为通过。
 set clocks [get_clocks m8_clk]
-if {[get_collection_size $clocks] != 1} { error "必须存在唯一的 m8_clk" }
+if {[get_collection_size [get_clocks *]] != 1 || [get_collection_size $clocks] != 1} {
+    error "Expected exactly one clock: m8_clk"
+}
 foreach_in_collection clock $clocks {
-    if {abs([get_clock_info -period $clock] - 2.500) > 0.0001} {
-        error "m8_clk 不是 2.500 ns，不能作为 400 MHz 验收"
+    if {abs([get_clock_info $clock -period] - 2.500) > 0.00001} {
+        error "Clock period is not 2.500 ns"
     }
 }
-set summary [open reports/core_slack.txt w]
-puts $summary "M8 400 MHz post-fit，模式=$mode"
-set bad 0
-foreach kind {setup hold} {
-    set paths [get_timing_paths -$kind -npaths 1 -from_clock $clocks -to_clock $clocks]
-    if {[get_collection_size $paths] == 0} {
-        puts $summary "$kind: 未找到路径，结果无效"
-        set bad 1
-    } else {
-        foreach_in_collection path $paths {
-            set slack [get_path_info -slack $path]
-            puts $summary "$kind worst slack: $slack ns"
-            if {$slack < 0} { set bad 1 }
+report_clocks -file $out/clocks.rpt
+report_sdc -file $out/constraints.rpt
+set registers [all_registers]
+set core [get_registers {*core_*}]
+if {[get_collection_size $core] < 100} { error "M8 core registers missing" }
+set summary [open $out/summary.tsv w]
+puts $summary "corner\tcondition\tgroup\tcheck\tslack_ns\tfrom\tto"
+set index 0
+set violations 0
+foreach_in_collection op [get_available_operating_conditions -all] {
+    incr index
+    set_operating_conditions $op
+    update_timing_netlist
+    set condition [get_operating_conditions_info $op -display_name]
+    report_clock_fmax_summary -file $out/corner_${index}_fmax.rpt
+    check_timing -file $out/corner_${index}_check_timing.rpt
+    report_ucp -file $out/corner_${index}_unconstrained.rpt
+    set groups [list all_internal $registers core_internal $core]
+    if {$mode eq "physical"} { lappend groups all_paths {} }
+    foreach {group endpoints} $groups {
+        foreach kind {setup hold recovery removal} {
+            set options [list -$kind]
+            if {$group ne "all_paths"} { lappend options -from $endpoints -to $endpoints }
+            report_timing {*}$options -npaths 30 -detail full_path \
+                -file $out/corner_${index}_${group}_${kind}.rpt
+            set paths [get_timing_paths {*}$options -npaths 1]
+            if {[get_collection_size $paths] == 0} {
+                if {$kind in {setup hold}} { error "No $group $kind paths" }
+                puts $summary "$index\t$condition\t$group\t$kind\tN/A\t\t"
+            }
+            foreach_in_collection path $paths {
+                set slack [get_path_info $path -slack]
+                if {$slack < 0} { incr violations }
+                puts $summary "$index\t$condition\t$group\t$kind\t$slack\t[get_node_info -name [get_path_info $path -from]]\t[get_node_info -name [get_path_info $path -to]]"
+            }
         }
     }
-}
-puts $summary "必须同时阅读所有 corner 的标准 sta.rpt、unconstrained.rpt 和 recovery/removal 报告。"
-if {$mode eq "virtual"} {
-    puts $summary "测试数据口使用 virtual pin；未验证真实 pin/I/O/异步复位释放，不能据此作板级通过结论。"
-} else {
-    puts $summary "physical 模式仍需人工确认板卡约束覆盖全部 I/O，且所有 corner 无负 slack。"
+    report_min_pulse_width -nworst 20 -detail full_path \
+        -file $out/corner_${index}_min_pulse_width.rpt
+    flush $summary
 }
 close $summary
+if {$index == 0} { error "No operating conditions" }
 delete_timing_netlist
 project_close
-if {$bad} { error "核心 setup/hold 未通过或无有效路径，见 reports/" }
-puts "当前 timing corner 的核心 setup/hold 无负 slack；其余验收见 reports/ 与 output_files/m8.sta.rpt。"
+puts "M8 400 MHz post-fit: $index corners, $violations negative checks, mode=$mode"
+puts "Virtual tester I/O and external reset release are NOT board sign-off."
+if {$violations} { exit 2 }

@@ -48,7 +48,16 @@ context/payload -> M2 -> TX tap -> M3 -> wire model -> RxTop (M4-M8)
 make -C integrations/e2e test PYTHON=<cocotb2 python>
 # 或从根目录
 make test-e2e PYTHON=<cocotb2 python>
+# 四态仿真交叉检查
+make -C integrations/e2e test SIM=icarus PYTHON=<cocotb2 python>
 ```
+
+`test`/`test-long` 会核对 JUnit XML，要求两个用例完整通过且无 failure/error/skip；
+不能仅凭 simulator/runner 的退出码判定成功。`check-results SIM=...` 可独立复核已有 XML。
+测试台将全部 BSV `EN_*` 输入初始化为 0（包括未使用的方法），以免四态仿真下的 X
+污染方法就绪条件；结束时取消并等待所有后台任务，避免 cocotb 2.1 嵌套 timeout
+协程未清理完成而产生失败。共享 runner 同时包含 `BRAM1.v`、`BRAM2.v`，支持当前
+联合 RX 树生成的两种 BRAM primitive。
 
 | 用例 | 内容 |
 |---|---|

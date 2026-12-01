@@ -6,7 +6,21 @@
 
 本次已拆分主要的 payload 对齐组合网络，并提供低引脚测试封装、完整 Verilog 依赖导出和 2.5 ns Quartus 约束。
 
-**目前未指定实际 FPGA，未执行目标器件的 Quartus 综合/Fitter/post-fit STA，因此不能声称已经达到 400 MHz。** 功能仿真使用的 2 ns 时钟不含器件延迟，不是 500 MHz 或 400 MHz 的时序证据。最终以目标器件、实际 speed grade、全部相关 corner 的 TimeQuest 报告为准。
+**2026-11-30：Agilex 7 / AGIB027R29A1E2VC 的独立核心 benchmark 已通过 400 MHz post-fit 验收。** Quartus Prime Pro 25.1.0 Build 129、Patch 0.36；CLK 约束为 2.500 ns。全部五个可用角落最低 Fmax/Restricted Fmax 为 **401.28 MHz**，setup 最小 **+0.008 ns**，hold 最小 **+0.001 ns**，最小脉宽 slack 最小 **+0.798 ns**。约束检查全部为 0，六类 setup/hold 未约束计数全部为 0；同步 reset 下 recovery/removal 无适用路径，不记作已分析通过。
+
+验收范围是下文 `TIMING_SCOPE=core`：只排除虚拟 stimulus/observation 端口边界，没有内部寄存器路径例外。**不代表物理诊断口、板级 I/O 或 PLL/实际 400 MHz 时钟源已验证。** 原物理窄口基线在既定 I/O 预算下失败（126.58 MHz、setup -5.400 ns），其报告保留，不能用核心 PASS 替代。当前裕量仅 8 ps setup / 1 ps hold，集成、布局或器件/约束变化必须重新编译。器件状态仍标记 Preliminary，工具还提示 clock uncertainty characteristics preliminary；上板需处理 Reset Release IP、PLL、pin location 和真实 I/O 约束。
+
+通过轮次：`build/timing-iterations/20261130-123107-5411b7/`。`result.json` 为机器判定，`project/timing_reports/summary.tsv` 和 `corner_*` 为五角落原始证据；`project/m7_core_400mhz.qpf` 可在 GUI 打开。该轮结束时已核对源码 SHA256；后续仿真流程修复见末尾，原始源码快照不改写。48/48 功能测试全部通过，覆盖 native、诊断封装、实际导出 RTL 和退休流水满载/故障专项；这些仿真结果不单独作为频率证据。
+
+| Operating condition | Fmax / Restricted Fmax (MHz) | Setup slack (ns) | Hold slack (ns) |
+|---|---:|---:|---:|
+| Slow vid2 100C | 402.41 | +0.015 | +0.039 |
+| Slow vid2b 100C | 401.28 | +0.008 | +0.043 |
+| Fast vid2a 0C | 531.35 | +0.618 | +0.011 |
+| Fast vid2a 100C | 495.05 | +0.480 | +0.007 |
+| Fast vid2 100C | 496.28 | +0.485 | +0.001 |
+
+核心迭代记录：浅 FIFO 逻辑映射、透明原生接口为 354.74 MHz；独立 lane 综合后为 359.32 MHz；退休 select/commit 两级为 395.73 MHz（该轮另因验证文件变更标记 stale，不作为最终证据）；select/capture/commit 三级为 401.28 MHz 并正式通过。尝试外加 FIFO 接口边界时因 DMA 接受/反压语义改变触发功能失败，已撤回，未用于最终工程。
 
 ### RTL 修改
 
@@ -18,11 +32,13 @@
 4. BE 使用独立逐位比较，不再串接动态左移与减一。next offset 使用末 beat 选择或 `offset + 32`，EOP 不再等待变长加法后的比较。
 5. `waitingRead` 与 `alignmentPending` 分离；输出提交后才推进 offset/设置 payloadDone。输出反压保留 token，非法额外响应或 early completion 优先终结该 lane 的流水，不能继续提交待发 beat。
 
+6. `mkRxDmaLane` 独立综合以隔离 lane 调度域。全局退休采用 select/capture/commit 三级：先按完整 64-bit globalSeq 锁定 lane，再取数并出队保存 retire token，最后写 retireQ 后才增加 head；输出满载保留 token，任何 sticky fault 冻结已选择的 lane 或 pending token，reset 清除状态。选中与取数之间 lane FIFO 不会变化，因为退休流水是该 FIFO 的唯一消费者。该改动增加两拍退休延迟，提交上限为每三拍一条，不增加外部 descriptor/payload 缓冲，也不改变 DMA 接受握手。
+
 仍保持每 lane 单 packet、单 read 在途，错误 sticky fail-stop、epoch/identity 检查、一次 release、四 lane globalSeq 有序 retire。没有通过缩短 globalSeq、删掉检查或绑常量来改善时序。
 
 **代价**：相对旧实现增加一个 payload 对齐周期，单 read 往返模型下每 beat 间隔也增加一拍；不是吞吐优化。既有最大 payload 用例在相同测试驱动下从 1060 ns 增至 1316 ns（128 beats，各增加 2 ns）。该数值是功能测试耗时，不是硬件线速测量。若还需要提高持续吞吐，应另行设计带 credit 的多笔 read 流水，不能简单提前清除 waitingRead。
 
-其余潜在路径包括 64-bit retire 比较/递增、四路 retire 仲裁、fault/ready 扇出及宽 FIFO 选择网络。它们需要 STA 排序后再决定是否继续拆分；本次没有用 false path 或 multicycle 掩盖它们。
+其余潜在路径包括 64-bit retire 比较/递增、四路 retire 仲裁、fault/ready 扇出及宽 FIFO 选择网络。按 STA 排序逐轮整改；没有用内部 false path 或 multicycle 掩盖它们。
 
 ## 两种导出顶层
 
@@ -46,8 +62,9 @@ RTL 信号位数按生成 Verilog 的端口表统计，不是 Fitter 最终 phys
 以下命令在 **本模块目录** 执行：
 
 ```bash
-cd /home/mmhh/rdma-ji/open-rdma-design/OpenRDMA-flow/m7_rx_dma_placement
-PY=/home/mmhh/miniconda3/envs/cocotb2/bin/python
+cd /home/ziheng/rdma-ji/open-rdma-rtl/m7_rx_dma_placement
+export PATH=/home/ziheng/.local/opt/rdma-sim/bin:/home/ziheng/.local/opt/rdma-bsc-2025.01.1.Ap8SSv/bsc-2025.01.1-ubuntu-22.04/bin:$PATH
+PY=/home/ziheng/.venvs/rdma-cocotb2/bin/python
 
 # 低引脚顶层、全部依赖，并做 Icarus 解析与 Verilator lint
 make check-quartus-rtl PYTHON="$PY"
@@ -65,9 +82,8 @@ make production-rtl PYTHON="$PY"
 工具入口按 Quartus Prime Pro 25.1 校验。用户必须显式设置实际器件 family 与完整型号（包括 speed grade）；不默认选用某个 Agilex 型号。
 
 ```bash
-# 将下列值替换为目标器件，而不是照抄占位值
-FAMILY='你的器件 family'
-DEVICE='你的完整器件型号'
+FAMILY='Agilex 7'
+DEVICE=AGIB027R29A1E2VC
 
 # 仅生成 QPF/QSF，适合随后在 GUI 中检查和编译
 make quartus-project PYTHON="$PY" \
@@ -90,7 +106,7 @@ make quartus-timing PYTHON="$PY" \
 | `quartus-report` | 对已有编译数据库重新出专项时序报告，不重新导出/综合 |
 | `quartus-timing` | 完整编译后调用专项报告 |
 
-工程脚本重新生成 QSF，因此会覆盖这个生成工程的手工设置。**若已在 GUI 添加 board pin、PLL、I/O standard 等，不要再次调用生成 target 覆盖设置；在 Quartus GUI 编译现有工程，或执行 `quartus_sh --flow compile build/quartus-work/m7_quartus`。** 建议把板级工程放在另一目录并导入 bundle，而不是修改生成物。
+工程脚本拒绝覆盖非空工程目录，并把本轮 SDC 复制到工程中固定下来。重新生成请使用新的 `QUARTUS_WORK_DIR`。若已在 GUI 添加 board pin、PLL、I/O standard 等，在 Quartus GUI 编译现有工程，或执行 `quartus_sh --flow compile build/quartus-work/m7_quartus`。建议把板级工程放在另一目录并导入 bundle，而不是修改生成物。
 
 ### 手工放入已有 Quartus 工程
 
@@ -109,11 +125,33 @@ make quartus-timing PYTHON="$PY" \
 报告位置：
 
 - `build/quartus-work/output_files/`：Quartus 自带 synthesis、Fitter、TimeQuest 报告。
-- `build/quartus-work/timing_reports/summary.txt`：专项 summary。
-- 同目录 `default_*`、`corner_*`：各 operating condition 的最差 setup/hold/recovery/removal 路径。
-- `unconstrained.rpt`、`check_timing.rpt`：约束覆盖与一致性。
+- `build/quartus-work/timing_reports/summary.tsv`：每角落的全部路径和核心内部路径 slack、起止点。
+- 同目录 `corner_*`：各 operating condition 的最差 setup/hold/recovery/removal、Fmax 和最小脉宽。
+- `clocks.rpt`、`constraints.rpt`、`unconstrained_paths.rpt`、`check_timing.rpt`：时钟、约束覆盖与一致性。
 
-`report_timing.tcl` 返回码：1=已识别负 slack 或关键未约束路径；2=执行失败；**3=需人工确认**。当前为避免把 `check_timing` 命令成功误认为零问题，它会要求人工检查该报告，因此即使列出的 slack 非负，也通常返回 3；这不等于已经 PASS，也不必然表示数据路径违例。
+`report_timing.tcl` 验证唯一时钟 CLK 的周期为 2.500 ns，并遍历 `get_available_operating_conditions -all`。返回 2 表示存在负 slack，执行错误也不能视为通过。此脚本只负责详细报告；完整机器判定由下述 `timing-iteration` 检查 Fmax、最小脉宽、约束、未约束路径和功能回归，不能仅根据 Tcl 返回 0 宣称 PASS。
+
+### 可复现的一轮自动验收（默认 M4 同口径 core benchmark）
+
+`TIMING_SCOPE=core` 使用 `src/M7CoreBenchmark.bsv` 的原生四 lane 接口，不经过串行诊断 staging/reply 逻辑，也不添加改变 descriptor/payload 接受时机的外部 FIFO。外层 `m7_core_benchmark` 仅寄存外部同步 reset；所有 lane、队列和数据位均可激励和观察，没有绑常量裁剪核心。浅 FIFO 仅在导出副本上添加 `ramstyle="logic"`，不修改 BSC 安装或共享库。其功能测试直接使用实际导出的 RTL 和私有 FIFO primitive。
+
+工程用虚拟 stimulus/observation 端口，只有 CLK 是物理引脚。`quartus/m7_core_400mhz.sdc` 仅排除虚拟输入到首级寄存器、末级寄存器到虚拟输出的路径；外部 reset 也先采样进 `reset_n_q`，其内部 reset 分发照常参与时序。**没有内部寄存器到寄存器的 false path 或 multicycle。** 这是核心集成频率评估，不是物理诊断口或板卡通过。
+
+```bash
+export PATH=/home/ziheng/.local/opt/rdma-sim/bin:/home/ziheng/.local/opt/rdma-bsc-2025.01.1.Ap8SSv/bsc-2025.01.1-ubuntu-22.04/bin:$PATH
+make timing-iteration PYTHON=/home/ziheng/.venvs/rdma-cocotb2/bin/python \
+  QUARTUS_FAMILY='Agilex 7' QUARTUS_DEVICE=AGIB027R29A1E2VC
+```
+
+每轮创建独立 `build/timing-iterations/<时间-唯一后缀>/`，保存源码快照与 SHA256、工作区 diff、实际导出 RTL、SDC、工具版本、日志、JUnit XML、完整 Quartus 工程和 `result.json`。先跑核心 10 例与封装 2 例（Verilator/Icarus），core 模式再对实际导出 native RTL 各跑 10 例（每轮共 44 例），再运行 retireQ 满载/故障冻结 pending token 的专项检查各 2 例（总计 48 例），然后综合、布局布线并执行多角落 STA。源码在执行期间变化会拒绝接受结果。此入口执行一轮；失败后按详细关键路径修正 RTL，再执行下一轮，不盲目重试同一设计或放宽核心约束。
+
+返回码：0=指定范围完整验收通过，2=证据完整但时序失败，1=流程或证据不完整。所有角落同时要求 Fmax/Restricted Fmax >=400 MHz，setup/hold 非负，存在的 recovery/removal 非负，最小脉宽无违例，`check_timing` 全部检查计数为 0，setup/hold 未约束路径为 0。core 模式只有上述虚拟接口边界例外，diagnostic 模式没有任何路径例外。
+
+要复现保留物理窄口的评估，加 `TIMING_SCOPE=diagnostic`；它仍使用 `m7_400mhz.sdc` 的同步 I/O 预算，并对实际导出诊断 RTL 各跑 2 例（每轮共 28 例）。诊断口或板级时序不能由 core 的 PASS 推断。
+
+解析器自测：`python -I tools/test_timing_iteration.py`；导出器自测：`python -I tools/test_export_quartus.py`。
+
+若只修改了报告/验证代码，可用同一解释器直接运行 `tools/timing_iteration.py --family 'Agilex 7' --device AGIB027R29A1E2VC --scope core --reuse-fit <先前轮次目录>`。它仍重新生成 RTL 并执行全部功能回归，要求所有 bundle 文件 SHA256 和 SDC 字节完全相同、目标器件相同且先前 Fitter 完成，才复制数据库并用当前脚本重做多角落 STA；RTL 或约束不同会拒绝复用。结果记录来源目录和校验值，不会把旧轮次伪装成重新布局布线。
 
 实际验收至少同时满足：
 
@@ -166,5 +204,11 @@ make test-diagnostic SIM=icarus PYTHON="$PY"   # 交叉仿真器验证
 已执行：核心 10 例与封装 2 例在 Verilator/Icarus 都通过；两个 bundle 均可独立 Icarus 解析及 Verilator lint。lint 存在 BSC FIFO primitive 的初始化截断/不完整 case 警告，不能表述为零警告。未修改 BSC 库来消除这些提示。
 
 覆盖包括四 lane × 32 alignment、全部 1..32-byte tail、连续 256 packet、跨 word、最大 payload、descriptor/payload 反压、错误 tag/word/valid、early completion、重复 response、epoch、倒序 completion 与有序 retire。
+
+2026-11-30 首次补充回归：Icarus RX native 5/5、TX→RX loopback 1/1；当时 E2E 的 Verilator/cocotb 2.1.0 XML 为 **0/2 PASS、2/2 FAIL**，两个数据流场景结束后因取消的后台任务未等待清理而报错。原始失败 XML、日志和状态仍保存在通过轮次的 `integration-results/`，未覆盖或改写为通过。
+
+同日继续验证当前联合工作区，保留其他会话的 M4/M6/M8 修改：共享 runner 补齐 `BRAM1.v`；E2E 测试台初始化全部 BSV `EN_*` 为 0，并在结束时取消、等待所有后台任务；E2E Make 入口增加严格的 2 用例 XML 检查，拒绝 failure/error/skip。Icarus E2E 2/2、RX native 5/5、TX→RX loopback 1/1 通过；正式 `make test SIM=icarus` 重跑与 XML 校验也通过。嵌套 timeout 取消及已完成/等待混合任务的两个专项检查通过。Verilator E2E 交叉验证也已通过 2/2，XML 无 failure/error/skip，运行期间记录的源码 SHA256 未变化。新证据单独保存在 `integrations/e2e/build/verification-runs/20261130-145136-cleanup-3ysn82y2/`，不混入旧轮次。
+
+M7/shared BSV、SDC 和时序脚本已复核与 401.28 MHz 的通过轮次一致；此次只修正仿真/验收流程，没有重新做 Quartus fit。当前联合版本的功能通过不代表整机 400 MHz 或板级时序通过。
 
 集成验证补充：早期并行任务争用 `integrations/*/build`，本会话 loopback 编译曾出现 `cc1plus Bus error`，随后停止重叠构建。M8 会话在当前 M4–M8 工作区版本上完成了串行重跑；本会话随后独立读取 JUnit XML，确认 RX native 5/5、TX→RX loopback 1/1、E2E 2/2，无 failure/error/skip。这些是当前联合版本的功能回归结果，不是仅 M7 改动的隔离对比，也不是 Quartus 时序证明。共享集成目录后续仍需串行使用。

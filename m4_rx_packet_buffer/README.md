@@ -1,10 +1,73 @@
 # M4：400 MHz 目标优化与 Quartus 低引脚验证
 
+## 可重复的核心时序迭代
+
+新增 `make timing-iteration`，与下文原有的低引脚板级测试工程分开。
+目标仍为完整四 lane、260 KiB payload、2.500 ns；不自动降低频率。
+
+```bash
+source /home/ziheng/.local/share/rdma/env.sh  # 本机工具环境；其他机器自行设置 PATH/PYTHON
+make -C m4_rx_packet_buffer timing-iteration PYTHON="$PYTHON" \
+  QUARTUS_FAMILY='Agilex 7' QUARTUS_DEVICE=AGIB027R29A1E2VC
+```
+
+每轮先穷举 65,536 种槽位占用状态和 524,288 种剩余字节预算比较，
+再串行执行 core、窄封装、宽基准及最终导出 RTL 的 Verilator/Icarus 回归，
+核对 XML 的测试数量、failure/error/skip，然后启动 synthesis、Fitter、STA。
+新增长度边界回归覆盖 4 lane 的 4095/4096、4137/4138/4139 等长度及超长帧后的恢复。
+基准工程采用 Quartus `HIGH PERFORMANCE EFFORT`，时钟始终为 2.500 ns。
+所有源码快照、哈希、RTL bundle、测试 XML、日志、工程、分角落路径和机器判定
+保存在独立的 `build/timing-iterations/<时间戳>-<唯一编号>/`；不会重建旧 GUI 工程。
+`result.json` 的 `state` 为 `passed`、`timing_failed` 或 `flow_failed`，分别返回 0、2、1
+（外层 make 对非零返回值统一返回失败）。锁文件防止多个迭代同时改写公共构建目录；
+外部手动构建也应避免与本流程并发。
+
+**验收范围：核心基准，不是板级 I/O。** `mkRxPacketBufferBenchmark` 用 FIFO2
+为全部宽接口建立寄存边界；额外的 `reset_n_q` 将外部 reset 采样后再分发到内部，
+其内部复位路径照常计时。顶层数据/控制端口是虚拟刺激/观测端口，只有这些端口到
+首级寄存器、末级寄存器到这些端口的路径明确设为 false path，**没有任何内部
+寄存器路径被排除**。原工程的板级 SDC 不改变。基准不含窄诊断命令控制器；
+所有 lane 和数据仍可由同一功能回归写入、回读、反压和释放，没有常量绑死。
+
+`result.json` 同时记录全部内部路径和按 `core_lanes_*` 名称筛选的核心路径。
+通过必须满足所有分析角落的内部 setup/hold、适用 recovery/removal、脉宽/最小周期、
+约束检查、未约束检查和八个完整 M20K payload bank 映射。
+Fitter 的资源汇总包含 FIFO 边界开销，应结合 entity 层次资源表区分，不能把总数
+直接称为裸核心资源，更不能把筛选路径的结果当成重新单独布局的核心结果。
+
+浅 SizedFIFO 的 `ramstyle="logic"` 只加入导出的私有支持库副本，保持原有深度及握手，
+不修改共享 BSC 安装，也不影响同步 payload BRAM 的推断。
+`timing_iteration.py` 负责可重复的构建/测量，不盲目改 RTL；当前会话的迭代循环
+根据每轮最差路径选择下一次修改。停止会话后，单独执行此 make 目标只运行一轮，
+不会启动隐藏的 AI 进程或无限消耗编译资源。
+
+
+## 已验证的核心基准结果（2026-11-30）
+
+在 `AGIB027R29A1E2VC`、Quartus Pro 25.1 Patch 0.36、High Performance Effort
+下，第三轮 `build/timing-iterations/20261130-114438-21cc31/` 的 `result.json`
+为 `passed`。这是 FIFO 寄存边界、虚拟测试端口的核心基准，不是原低引脚板级工程。
+
+| 检查 | 结果 |
+|---|---|
+| 时钟约束 / 最差报告 Fmax | 2.500 ns / 400.32 MHz |
+| 多角落最差 setup / hold | +0.002 ns / 0.000 ns，无违例 |
+| 最差最小脉宽/周期 slack | +0.694 ns |
+| 功能验证 | 两种仿真器共 64 个测试通过，无 failure/error/skip |
+| 穷举检查 | 65,536 个槽位状态，524,288 个字节预算比较 |
+| payload | 四 lane、八个 1040x256 bank，260 KiB，208 M20K |
+| 基准工程资源总量 | 34,326 ALM、98,995 寄存器，包含边界/虚拟引脚/重定时开销 |
+
+**最差 setup 仅 2 ps 裕量，属于边缘通过。** 不保证其他 seed、工具版本或集成系统
+同样通过；实际板级 I/O、PLL/时钟、Reset Release IP 和引脚仍需另外设计及验证。
+Quartus 仍提示该器件系列的 clock uncertainty characteristics 为 preliminary。
+源代码哈希与通过编译的快照一致；每轮独立保留失败或通过的产物，不把旧结果覆盖成成功。
+
 ## 范围与当前结论
 
 本模块是四 lane RX packet buffer。实现、综合封装、测试和工程脚本均位于本目录；公共类型和 BFM 仍只引用根级 `shared/`。
 
-**已完成结构性时序优化和功能回归，尚未证明具体 FPGA 上通过 400 MHz。** 用户尚未指定器件及速度等级，因此工程不默认套用其他模块的 device。必须在实际目标器件上完成 Fitter 和多角落 TimeQuest，才能得出 400 MHz 结论。
+**已在 AGIB027R29A1E2VC 上证明上述核心基准满足 400 MHz，但尚未证明原板级顶层通过。** 两种工程的边界和约束不同，不能互相替代；生产系统仍须完成实际板级 Fitter 和多角落 TimeQuest。
 
 | 项目 | 当前实现 |
 |---|---|
@@ -38,7 +101,7 @@ make -C m4_rx_packet_buffer test SIM=icarus PYTHON="$PY"
 make -C m4_rx_packet_buffer test-quartus SIM=icarus PYTHON="$PY"
 ```
 
-- 核心 9 例：原有 6 例，加相邻 low/high 边界、在途 release/复用、读写并行/连续 ingress、随机响应背压及错误队列背压。随机并行用例还检查 128 beat 连续输入不退化为每两周期一个 beat。
+- 核心 10 例：原有 6 例，加长度预算边界/超长帧恢复、相邻 low/high 边界、在途 release/复用、读写并行/连续 ingress、随机响应背压及错误队列背压。随机并行用例还检查 128 beat 连续输入不退化为每两周期一个 beat。
 - 窄顶层 2 例：四 lane 任意数据、header/长度/tag 和 payload 完整回读，释放/旧 tag 错误、状态、非法命令和 command/response 背压。
 - Make 会核验 cocotb XML，避免 testcase 失败但 runner 退出码仍为 0 时误报成功。
 - 当前 short/long 是同一组用例，不把 long alias 称为额外覆盖。

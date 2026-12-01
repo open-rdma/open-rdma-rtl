@@ -76,20 +76,20 @@ m5_rx_packet_parser/build/timing/
 
 ## Quartus CLI
 
-本机默认示例为 Agilex 7 `AGIB027R31B1E2VR0`；必须替换为实际器件完整料号，包括速度等级：
+本模块默认器件为 Agilex 7 `AGIB027R29A1E2VC`；其他器件必须指定实际完整料号，包括速度等级。下文历史记录中的 `AGIB027R31B1E2VR0` 结果不能代替目标器件验证：
 
 ```bash
 make -C m5_rx_packet_parser quartus-project PYTHON="$PY" \
-  QUARTUS_FAMILY="Agilex 7" QUARTUS_DEVICE=AGIB027R31B1E2VR0 \
-  QUARTUS_IO_MODE=virtual
+  QUARTUS_FAMILY="Agilex 7" QUARTUS_DEVICE=AGIB027R29A1E2VC \
+  TIMING_BUILD=build/agib027r29a1e2vc-400mhz QUARTUS_IO_MODE=virtual
 
 # 完整编译：Synthesis + Fitter + Timing Analyzer，并逐 corner 输出详细路径
 make -C m5_rx_packet_parser quartus-fit PYTHON="$PY" \
-  QUARTUS_FAMILY="Agilex 7" QUARTUS_DEVICE=AGIB027R31B1E2VR0 \
-  QUARTUS_IO_MODE=virtual
+  QUARTUS_FAMILY="Agilex 7" QUARTUS_DEVICE=AGIB027R29A1E2VC \
+  TIMING_BUILD=build/agib027r29a1e2vc-400mhz QUARTUS_IO_MODE=virtual
 ```
 
-生成工程位于 `build/timing/quartus-virtual/m5_timing.qpf`。两种模式必须分别解释结果：
+上述目标器件工程位于 `build/agib027r29a1e2vc-400mhz/quartus-virtual/m5_timing.qpf`；不指定 `TIMING_BUILD` 时仍位于 `build/timing/`。两种模式必须分别解释结果：
 
 | 模式 | 用途 | 引脚与签核边界 |
 |---|---|---|

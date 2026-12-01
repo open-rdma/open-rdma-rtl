@@ -26,6 +26,15 @@ QUARTUS_STA ?= quartus_sta
 QUARTUS_FAMILY ?=
 QUARTUS_DEVICE ?=
 QUARTUS_WORK_DIR ?= build/quartus-work
+TIMING_RUN_ROOT ?= build/timing-iterations
+TIMING_SCOPE ?= core
+
+.PHONY: timing-iteration
+timing-iteration:
+	@test -n "$(QUARTUS_FAMILY)" -a -n "$(QUARTUS_DEVICE)" || \
+		{ echo 'Set QUARTUS_FAMILY and QUARTUS_DEVICE explicitly'; exit 2; }
+	$(PYTHON) tools/timing_iteration.py --family "$(QUARTUS_FAMILY)" \
+		--device "$(QUARTUS_DEVICE)" --bsc "$(BSC)" --scope "$(TIMING_SCOPE)" --run-root "$(TIMING_RUN_ROOT)"
 
 .PHONY: production-verilog quartus-verilog production-rtl quartus-rtl \
  check-quartus-rtl quartus-project quartus-synth quartus-compile quartus-report quartus-timing test-diagnostic
@@ -69,6 +78,39 @@ quartus-report:
 
 quartus-timing: quartus-compile
 	$(MAKE) quartus-report QUARTUS_WORK_DIR=$(QUARTUS_WORK_DIR) QUARTUS_STA=$(QUARTUS_STA)
+
+.PHONY: benchmark-rtl test-benchmark-rtl
+benchmark-rtl: preflight
+	mkdir -p build/benchmark-bsc
+	$(BSC) $(BSC_FLAGS) -elab -verilog -remove-dollar -p $(BSC_PATH) \
+		-bdir build/benchmark-bsc -vdir build/benchmark-bsc -info-dir build/benchmark-bsc \
+		-g mkM7CoreBenchmark src/M7CoreBenchmark.bsv
+	$(PYTHON) tools/export_quartus.py --bsc $(BSC) --bdir build/benchmark-bsc \
+		--vdir build/benchmark-bsc --top mkM7CoreBenchmark --output build/benchmark-rtl \
+		--benchmark --fifo-logic
+	mkdir -p build/benchmark-check
+	cd build/benchmark-rtl && iverilog -g2012 -s m7_core_benchmark -o ../benchmark-check/m7.vvp -f m7.f
+	cd build/benchmark-rtl && verilator --lint-only --Wno-fatal --top-module m7_core_benchmark -f m7.f
+
+test-benchmark-rtl:
+	SIM=$(SIM) BSC=$(BSC) PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
+		$(PYTHON) -m openrdma_flow_tb.sim.runner --project-root $(CURDIR) \
+		--config tools/benchmark_sim_config.py --target benchmark_rtl --suite short
+	$(PYTHON) -c 'import xml.etree.ElementTree as E; r=E.parse("build/benchmark-rtl-test/$(SIM)/results-benchmark_rtl-short.xml").getroot(); assert len(r.findall(".//testcase")) == 10 and not any(r.findall(".//"+t) for t in ("failure", "error", "skipped"))'
+
+.PHONY: test-retire-pipeline
+test-retire-pipeline:
+	SIM=$(SIM) BSC=$(BSC) PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
+		$(PYTHON) -m openrdma_flow_tb.sim.runner --project-root $(CURDIR) \
+		--config tools/retire_sim_config.py --target retire_pipeline --suite short
+	$(PYTHON) -c 'import xml.etree.ElementTree as E; r=E.parse("build/retire-pipeline-test/$(SIM)/results-retire_pipeline-short.xml").getroot(); assert len(r.findall(".//testcase")) == 2 and not any(r.findall(".//"+t) for t in ("failure", "error", "skipped"))'
+
+.PHONY: test-exported-rtl
+test-exported-rtl:
+	SIM=$(SIM) BSC=$(BSC) PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
+		$(PYTHON) -m openrdma_flow_tb.sim.runner --project-root $(CURDIR) \
+		--config $(SIM_CONFIG) --target exported_quartus --suite short
+	$(PYTHON) -c 'import xml.etree.ElementTree as E; r=E.parse("build/exported-quartus/cocotb/$(SIM)/results-exported_quartus-short.xml").getroot(); assert len(r.findall(".//testcase")) == 2 and not any(r.findall(".//"+t) for t in ("failure", "error", "skipped"))'
 
 test-diagnostic:
 	$(MAKE) test TARGET=quartus PYTHON=$(PYTHON) SIM=$(SIM)

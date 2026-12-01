@@ -22,7 +22,7 @@ set failed [catch {
         }
     }
     report_clocks -file [file join $report_dir clocks.rpt]
-    check_timing -include {no_clock multiple_clock generated_clock loops latches no_input_delay no_output_delay partial_input_delay partial_output_delay io_min_max_delay_consistency} \
+    check_timing -include {no_clock multiple_clock generated_clock loops unsupported_latches no_input_delay no_output_delay partial_input_delay partial_output_delay io_min_max_delay_consistency} \
         -file [file join $report_dir check_timing.rpt]
     report_ucp -file [file join $report_dir unconstrained_paths.rpt]
     set summary [open [file join $report_dir summary.txt] w]

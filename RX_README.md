@@ -2,7 +2,7 @@
 
 RX 使用 M4–M8 五个 unit，由 `integrations/rx/` 连接。各 unit 保留私有 RTL、TB 和测试，但从根级 `shared/` 引用唯一 Common/Tx/Rx 类型与公共 cocotb 基础设施。unit 可在仓库内独立构建，不再支持脱离仓库复制。
 
-> 这是功能 MVP，不等于 400G production 实现。当前 RX 只解析 `WIRE_LEGACY_PRIVATE`，尚不支持实验性的 `WIRE_MRC_IPV4_ECMP_NO_ICRC`、ICRC/FCS、真实 PCIe posted-write drain、GPU cache 可见性、散页 GPU MR、Quartus P&R 或板级 FTile 联调。
+> 这是功能 MVP，不等于 400G production 实现。当前 RX 只解析 `WIRE_LEGACY_PRIVATE`，尚不支持实验性的 `WIRE_MRC_IPV4_ECMP_NO_ICRC`、ICRC/FCS、真实 PCIe posted-write drain、GPU cache 可见性、散页 GPU MR 或板级 FTile 联调。
 
 ## 目录结构
 
@@ -101,16 +101,71 @@ make production-rx-verilog
 
 short matrix 包含 M4 6 例、M5 3 例、M6 8 例、M7 5 例、M8 9 例、RxTop 5 例和 current TX→RX loopback 1 例，共 37 例。long matrix 在 M6 增加固定 seed `0x52444D41` 的 reorder/lane-mix 场景，共 38 例。实际执行结果见 `RX_VALIDATION.md`。
 
+## 整条 RX 的 Quartus 400 MHz 迭代
+
+`integrations/rx` 的 `timing-iteration` 使用生产 `mkRxTop`，直接连接 M4–M8，
+不是五个子模块 timing wrapper 的拼接。需要 Quartus Pro、完整器件支持、BSC、
+cocotb 2、支持 `--timing` 的 Verilator 5，以及 Icarus。工具必须在 PATH 中；
+`PYTHON` 和 `BSC` 可显式指定。
+
+```bash
+export PATH="$HOME/.local/opt/rdma-sim/bin:$PATH"
+make -C integrations/rx timing-iteration \
+  PYTHON="$HOME/.venvs/rdma-cocotb2/bin/python" \
+  BSC="$HOME/.local/opt/bsc-2025.01.1/bin/bsc" \
+  QUARTUS_FAMILY="Agilex 7" QUARTUS_DEVICE=AGIB027R29A1E2VC
+```
+
+每次调用创建新的 `integrations/rx/build/timing-iterations/<timestamp-id>/`，
+保存源码及 SHA256、工作区 diff、可移动 RTL bundle、功能回归 XML、Quartus 工程、
+布局布线日志、各工作角的时序报告和 `result.json`。流水线先运行自动化自测和 preflight，
+再导出生产 RTL，对同一 bundle 加载 Altera RAM 功能模型，在 Icarus 中运行 5 个 RX 用例；
+Verilator 和 Icarus 另各运行现有 RX Top 与 TX→RX loopback 集成回归，
+最后执行 synthesis、fit 和 STA。厂商模型在当前 Verilator 工具链中存在 C++ 编译兼容性问题，
+因此不能声称 Quartus RAM bundle 已通过 Verilator；Verilator 集成回归使用 BSC 通用 RAM 模型。
+
+时钟为 2.500 ns。仅最外层虚拟引脚路径排除，所有输入、输出均有边界寄存器，
+模块内部及 M4–M8 模块间寄存器路径不做 false-path 或 multicycle 放宽。
+检查所有可用工作角的 setup、hold、recovery、removal、最小脉宽、Fmax/Restricted Fmax，
+以及未约束路径、各模块寄存器保留情况、M4/M6 RAM 映射、Signoff Design Assistant
+High 违规/waived 计数和 GUI Design Closure Summary。另对 M4 核心运行两种仿真器各 10 项测试。
+
+这是 **registered-boundary out-of-context 内部时序验证**，不是板级 I/O 签核：
+未指定板级时钟引脚、MAC/PCIe I/O delay 或 Reset Release IP 集成。
+外层采样壳仅供时序测量，不是协议保持的 BSV ready/enable 适配器；
+功能回归针对壳内未经改写的生产 `mkRxTop`。`result.json` 只有在功能、全部时序、
+Signoff High 规则及 GUI Design Closure 门禁通过时才为 `state=passed`；这仍不是板级签核。
+Elaborated/Synthesized 阶段的 Reset Release IP 问题另存于 `earlier_stage_findings`，不隐藏。
+退出码 2 表示时序或设计规则未通过，1 表示流程错误；修改后重新运行，旧轮次不覆盖。
+
+2026-12-01 最新通过轮次为：
+`integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/result.json`。
+`timing_passed`、`design_assistant_passed`、`design_closure_passed` 均为 true，
+源码指纹未变。Quartus Pro 25.1，器件 `AGIB027R29A1E2VC`，5 个工作角最低普通/Restricted
+Fmax 均为 **400.32 MHz**；最差 setup、hold 均为 **+0.002 ns**，最小脉宽 **+0.595 ns**。
+CDC-50006 / CDC-50007 均为 0，waived 均为 0；GUI Design Closure 为 Pass，
+Design Assistant Summary 仍有板级 CLK 引脚未指定等 Medium/Low 提示。
+M4 八个 1040×256 payload M20K bank、M6 64×217 pending packet M20K 均保留。
+功能门禁：仲裁器 22,528 种组合穷举、两种仿真器各 M4 10/10、RX Top 5/5、
+TX→RX loopback 1/1，以及实际厂商 RAM bundle 的 Icarus 5/5；自动化单元测试 14/14。
+
+旧轮次 `20261201-004455-5f06ec` 只有时序通过，存在 CDC High，GUI Design Closure 为 Fail；
+历史 `passed=true` 是旧验收器漏检的结果，不能作为完整 Design Closure 通过依据。
+后续修正了 16 组 OOC 测量总线的同步器识别，并对 M4 读请求分级、generation 反馈局部化，
+恢复了 CDC 清零条件下的 400 MHz。全局 FIFO 逻辑映射实验未被保留为默认方案。
+完整轮次、资源、GUI 验证与剩余限制见 `report/rx-m4-m8-quartus-validation.md`。
+**时序余量极小，不保证其他 seed、RTL 改动或板级集成后仍通过**，每次集成后须重新运行。
+
 ## DMA adapter 契约
 
 每个唯一 packet 输出一个 `RxDmaWriteRequest` 和若干连续 `RxDmaPayloadBeat`，输入一个回显 `globalSeq/lane/epoch` 的 `RxDmaCompletion`。adapter 可拆分内部 PCIe transaction，但 `success` 必须表示 payload 已达到 Ordered Flag 所需的 ordered placement completion point；不能把 descriptor 入队或普通 posted write 发出当作完成。
 
 ## 已知限制
 
-- Packet Buffer 仍是 beat-addressed `RegFile` 功能存储，尚未替换为 banked BRAM/URAM primitive。
+- Packet Buffer payload 已使用八个 banked M20K（四 lane 的 even/odd bank），尚无真实板级 FTile 联调。
 - RQ state owner 每次只提交一个 candidate，pending resolver 与 ingress 调度尚未优化到四 lane line-rate。
 - 每个 DMA lane 只有一个 packet outstanding。
 - ACK/SACK/NAK 目前是 NIC 内部事件，尚未编码成网络控制包。
 - Ordered Queue 使用固定 cursor 的 per-QP round-robin。
 - sticky fault 需要 reset 建立新 epoch；尚无在线 stop/drain/reconfigure。
-- 尚未验证 Quartus P&R、真实 FTile/PCIe/GPU、ICRC/FCS、标准 RoCE/MRC 互操作、IOMMU/ATS 或形式验证。
+- 已验证整条 RX 的 Quartus OOC P&R（见上节），尚未验证板级时序、真实 FTile/PCIe/GPU、ICRC/FCS、标准 RoCE/MRC 互操作、IOMMU/ATS 或形式验证。

@@ -47,6 +47,31 @@ class PacketBufferTB:
 
 
 @cocotb.test()
+async def test_length_budget_boundaries_and_recovery(dut):
+    tb = PacketBufferTB(dut)
+    await reset_dut(dut)
+    valid_lengths = (1, 31, 32, 33, 4095, 4096, 4106, 4107, 4128, 4137, 4138)
+    for lane in range(4):
+        for length in (*valid_lengths, 4139, 4160, 4161, 1):
+            payload = bytes((index * 29 + lane * 13) & 255 for index in range(length))
+            await tb.send(lane, payload)
+            if length <= 4138:
+                frame = await pipe_get(tb.frames[lane], tb.clock, RxBufferedFrame)
+                assert int(frame.bytes) == length
+                assert int(frame.beats) == (length + 31) // 32
+                last = (length - 1) // 32
+                response = await tb.read_word(lane, frame, last)
+                assert int(response.valid) == 1
+                assert int(response.low) == expected_word(payload, last)
+                await pipe_put(tb.releases[lane], tb.clock, RxBufferRelease(tag=frame.tag))
+            else:
+                error = await pipe_get(tb.errors[lane], tb.clock, RxError)
+                assert int(error.code) == 0
+                await assert_pipe_empty(tb.frames[lane], tb.clock)
+        await assert_pipe_empty(tb.errors[lane], tb.clock)
+
+
+@cocotb.test()
 async def test_four_lanes_store_and_read_exact_bytes(dut):
     tb = PacketBufferTB(dut)
     await reset_dut(dut)

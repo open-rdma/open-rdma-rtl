@@ -23,16 +23,18 @@ function Maybe#(Bit#(2)) rxPickReleaseSource(Bit#(3) ready, Bit#(2) cursor);
     return result;
 endfunction
 
-function Maybe#(Bit#(4)) rxPickErrorSource(Bit#(11) ready, Bit#(4) cursor);
-    Maybe#(Bit#(4)) result = tagged Invalid;
-    for (Integer offset = 0; offset < 11; offset = offset + 1) begin
-        Bit#(5) wide = zeroExtend(cursor) + fromInteger(offset);
-        if (wide >= 11) wide = wide - 11;
-        Bit#(4) source = truncate(wide);
-        if (!isValid(result) && ready[source] == 1)
-            result = tagged Valid source;
+// Thermometer priority state removes dynamic rotate/index/encode/decode logic.
+// A zero masked set wraps to the lowest ready source; the result is one-hot.
+function Bit#(11) rxErrorGrant(Bit#(11) ready, Bit#(11) priorityMask);
+    Bit#(11) masked = ready & priorityMask;
+    Bit#(11) candidates = masked != 0 ? masked : ready;
+    Bit#(11) grant = 0;
+    Bool earlier = False;
+    for (Integer i = 0; i < 11; i = i + 1) begin
+        grant[i] = pack(candidates[i] == 1 && !earlier);
+        earlier = earlier || candidates[i] == 1;
     end
-    return result;
+    return grant;
 endfunction
 
 interface RxTopIfc;
@@ -79,7 +81,7 @@ module mkRxTop(RxTopIfc);
                     && configuredQpn[i] == configuredQpn[j])
                 uniqueQpn = False;
     FIFOF#(RxError) errorQ <- mkSizedFIFOF(32);
-    Reg#(Bit#(4)) errorCursor <- mkReg(0);
+    Reg#(Bit#(11)) errorPriorityMask <- mkReg('1);
     Vector#(4, Reg#(Bit#(2))) releaseCursor <- replicateM(mkReg(0));
     Bool anyFault = window.faulted || dma.faulted || ordered.faulted;
 
@@ -132,40 +134,40 @@ module mkRxTop(RxTopIfc);
         ready[10] = ordered.errorOut.notEmpty;
         return ready;
     endfunction
-    let selectedError = rxPickErrorSource(errorReadyMask(), errorCursor);
+    let selectedError = rxErrorGrant(errorReadyMask(), errorPriorityMask);
 
-    rule mergeBufferError0(isValid(selectedError) && fromMaybe(0, selectedError) == 0);
-        errorQ.enq(buffer.errors[0].first); buffer.errors[0].deq; errorCursor <= 1;
+    rule mergeBufferError0(selectedError[0] == 1);
+        errorQ.enq(buffer.errors[0].first); buffer.errors[0].deq; errorPriorityMask <= '1 << 1;
     endrule
-    rule mergeBufferError1(isValid(selectedError) && fromMaybe(0, selectedError) == 1);
-        errorQ.enq(buffer.errors[1].first); buffer.errors[1].deq; errorCursor <= 2;
+    rule mergeBufferError1(selectedError[1] == 1);
+        errorQ.enq(buffer.errors[1].first); buffer.errors[1].deq; errorPriorityMask <= '1 << 2;
     endrule
-    rule mergeBufferError2(isValid(selectedError) && fromMaybe(0, selectedError) == 2);
-        errorQ.enq(buffer.errors[2].first); buffer.errors[2].deq; errorCursor <= 3;
+    rule mergeBufferError2(selectedError[2] == 1);
+        errorQ.enq(buffer.errors[2].first); buffer.errors[2].deq; errorPriorityMask <= '1 << 3;
     endrule
-    rule mergeBufferError3(isValid(selectedError) && fromMaybe(0, selectedError) == 3);
-        errorQ.enq(buffer.errors[3].first); buffer.errors[3].deq; errorCursor <= 4;
+    rule mergeBufferError3(selectedError[3] == 1);
+        errorQ.enq(buffer.errors[3].first); buffer.errors[3].deq; errorPriorityMask <= '1 << 4;
     endrule
-    rule mergeParserError(isValid(selectedError) && fromMaybe(0, selectedError) == 4);
-        errorQ.enq(parser.errorOut.first); parser.errorOut.deq; errorCursor <= 5;
+    rule mergeParserError(selectedError[4] == 1);
+        errorQ.enq(parser.errorOut.first); parser.errorOut.deq; errorPriorityMask <= '1 << 5;
     endrule
-    rule mergeWindowError(isValid(selectedError) && fromMaybe(0, selectedError) == 5);
-        errorQ.enq(window.errorOut.first); window.errorOut.deq; errorCursor <= 6;
+    rule mergeWindowError(selectedError[5] == 1);
+        errorQ.enq(window.errorOut.first); window.errorOut.deq; errorPriorityMask <= '1 << 6;
     endrule
-    rule mergeDmaError0(isValid(selectedError) && fromMaybe(0, selectedError) == 6);
-        errorQ.enq(dma.errors[0].first); dma.errors[0].deq; errorCursor <= 7;
+    rule mergeDmaError0(selectedError[6] == 1);
+        errorQ.enq(dma.errors[0].first); dma.errors[0].deq; errorPriorityMask <= '1 << 7;
     endrule
-    rule mergeDmaError1(isValid(selectedError) && fromMaybe(0, selectedError) == 7);
-        errorQ.enq(dma.errors[1].first); dma.errors[1].deq; errorCursor <= 8;
+    rule mergeDmaError1(selectedError[7] == 1);
+        errorQ.enq(dma.errors[1].first); dma.errors[1].deq; errorPriorityMask <= '1 << 8;
     endrule
-    rule mergeDmaError2(isValid(selectedError) && fromMaybe(0, selectedError) == 8);
-        errorQ.enq(dma.errors[2].first); dma.errors[2].deq; errorCursor <= 9;
+    rule mergeDmaError2(selectedError[8] == 1);
+        errorQ.enq(dma.errors[2].first); dma.errors[2].deq; errorPriorityMask <= '1 << 9;
     endrule
-    rule mergeDmaError3(isValid(selectedError) && fromMaybe(0, selectedError) == 9);
-        errorQ.enq(dma.errors[3].first); dma.errors[3].deq; errorCursor <= 10;
+    rule mergeDmaError3(selectedError[9] == 1);
+        errorQ.enq(dma.errors[3].first); dma.errors[3].deq; errorPriorityMask <= '1 << 10;
     endrule
-    rule mergeOrderedError(isValid(selectedError) && fromMaybe(0, selectedError) == 10);
-        errorQ.enq(ordered.errorOut.first); ordered.errorOut.deq; errorCursor <= 0;
+    rule mergeOrderedError(selectedError[10] == 1);
+        errorQ.enq(ordered.errorOut.first); ordered.errorOut.deq; errorPriorityMask <= '1;
     endrule
 
     Vector#(4, PipeIn#(RxWireBeat)) wireInputs;

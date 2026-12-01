@@ -16,6 +16,7 @@ CPU 侧使用 production codec + ``retx_runtime`` 的 SACK-hole 策略，测试�
 from __future__ import annotations
 
 import cocotb
+from cocotb.task import CancelledError
 from cocotb.triggers import RisingEdge, with_timeout
 
 from openrdma_flow_tb.cocotb_bsv import ActionMethod, PipeIn, PipeOut
@@ -113,6 +114,10 @@ class E2eTB:
     def __init__(self, dut) -> None:
         self.dut = dut
         self.clock = dut.CLK
+        # Unused BSV action ports must stay inactive in four-state simulation.
+        for signal in dut:
+            if signal._name.startswith("EN_"):
+                signal.value = 0
 
         self.tx_context = PipeIn(dut, "txContextIn", self.clock)
         self.tx_payload = PipeIn(dut, "txPayloadIn", self.clock)
@@ -216,10 +221,16 @@ class E2eTB:
             self._tasks.append(cocotb.start_soon(self._service_dma_lane(lane)))
         self._tasks.append(cocotb.start_soon(self._drain_outputs()))
 
-    def stop_background(self) -> None:
-        for task in self._tasks:
+    async def stop_background(self) -> None:
+        tasks = self._tasks
+        self._tasks = []
+        for task in tasks:
             task.cancel()
-        self._tasks.clear()
+        for task in tasks:
+            try:
+                await task
+            except CancelledError:
+                pass
 
     async def _route_channel(self, channel: int) -> None:
         while True:
@@ -576,7 +587,7 @@ async def _run_retry_scenario(dut) -> None:
         assert final_holes == []
         assert cpu.ingest(final_header, final_holes, final_notification) == []
     finally:
-        tb.stop_background()
+        await tb.stop_background()
 
 
 @cocotb.test(timeout_time=2_000_000, timeout_unit="ns")
@@ -628,7 +639,7 @@ async def _run_normal_scenario(dut) -> None:
             (int(cqe.lastPsn), int(cqe.bytes), int(cqe.success)) for cqe in tb.cqes
         }
     finally:
-        tb.stop_background()
+        await tb.stop_background()
 
 
 @cocotb.test(timeout_time=1_000_000, timeout_unit="ns")

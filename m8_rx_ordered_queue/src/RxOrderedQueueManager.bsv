@@ -60,6 +60,25 @@ typedef struct {
     Bit#(64) regionBytes;
 } RxOrderedCheckedAddress deriving(Bits, Eq, FShow);
 
+// Keep the range comparators out of the final admission/error arbitration.
+typedef struct {
+    RxOrderedFlagIngress flag;
+    RxQpIndex qp;
+    Bool allowed;
+    Bit#(64) physical;
+} RxOrderedAdmission deriving(Bits, Eq, FShow);
+
+// The sign of a modular 24-bit subtraction needs only the low-bit borrow.
+// Compare three small slices in parallel instead of propagating a 24-bit carry.
+function Bool rxOrderedPsnAtOrAfter(TxPsn watermark, TxPsn barrier);
+    Bool borrowLow = watermark[7:0] < barrier[7:0];
+    Bool borrowMid = watermark[15:8] < barrier[15:8]
+        || (watermark[15:8] == barrier[15:8] && borrowLow);
+    Bool borrow = watermark[22:16] < barrier[22:16]
+        || (watermark[22:16] == barrier[22:16] && borrowMid);
+    return (watermark[23] == barrier[23]) != borrow;
+endfunction
+
 // 分段 carry：不让 64-bit 递增串接在动态 QP mux 后面。
 function Bit#(64) rxOrderedIncrement(Bit#(64) value);
     Bit#(16) a = value[15:0] + 1;
@@ -115,6 +134,20 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
     FIFOF#(RxOrderedCredit) creditQ <- mkSizedFIFOF(rxOrderedCreditQueueDepth);
     FIFOF#(RxCompletion) completionQ <- mkSizedFIFOF(rxOrderedCompletionQueueDepth);
     FIFOF#(RxError) errorQ <- mkSizedFIFOF(rxOrderedErrorQueueDepth);
+    // Fail-stop permits only one error per reset. Capture it before the RAM mux.
+    Reg#(RxError) pendingError <- mkRegU;
+    Reg#(Bool) errorPending <- mkReg(False);
+    function Action recordError(RxError value);
+        action
+            pendingError <= value;
+            errorPending <= True;
+        endaction
+    endfunction
+    // Must run after failed becomes True; otherwise the captured error is lost.
+    rule publishError(errorPending);
+        errorQ.enq(pendingError);
+        errorPending <= False;
+    endrule
 
     // 普通 FIFO 而非 bypass/pipeline FIFO：每级 ready 只依赖本级已寄存的占用。
     FIFOF#(RxOrderedDecoded) decodedQ <- mkSizedFIFOF(2);
@@ -122,6 +155,7 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
     FIFOF#(RxOrderedOffset) offsetQ <- mkSizedFIFOF(2);
     FIFOF#(RxOrderedAddressLow) addressLowQ <- mkSizedFIFOF(2);
     FIFOF#(RxOrderedCheckedAddress) checkedQ <- mkSizedFIFOF(2);
+    FIFOF#(RxOrderedAdmission) admissionQ <- mkSizedFIFOF(2);
 
     Reg#(RxGlobalSeq) expectedRetire <- mkReg(0);
     Reg#(RxOrderedSeq) nextOrderedSeq <- mkReg(0);
@@ -169,7 +203,7 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
             || retireQ.first.globalSeq != expectedRetire));
         let retired = retireQ.first;
         retireQ.deq;
-        errorQ.enq(RxError{qpn:retired.qpn, psn:retired.psn, code:RX_ORDERED_BAD_RETIRE});
+        recordError(RxError{qpn:retired.qpn, psn:retired.psn, code:RX_ORDERED_BAD_RETIRE});
         failed <= True;
     endrule
 
@@ -233,28 +267,35 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
         addressLowQ.deq;
     endrule
 
-    let checked = checkedQ.first;
-    Bool addressFits = rxOrderedAddressFits(checked);
-    rule rejectInvalidAddress(running && !failed && !addressFits);
+    rule validateAddress(running && !failed);
+        let value = checkedQ.first;
+        admissionQ.enq(RxOrderedAdmission{flag:value.flag, qp:value.qp,
+            allowed:rxOrderedAddressFits(value), physical:truncate(value.physical)});
         checkedQ.deq;
-        errorQ.enq(RxError{qpn:checked.flag.qpn, psn:checked.flag.barrierPsn,
+    endrule
+
+    let checked = admissionQ.first;
+    Bool addressFits = checked.allowed;
+    rule rejectInvalidAddress(running && !failed && !addressFits);
+        admissionQ.deq;
+        recordError(RxError{qpn:checked.flag.qpn, psn:checked.flag.barrierPsn,
             code:RX_ORDERED_BAD_FLAG});
         failed <= True;
     endrule
 
     for (Integer i = 0; i < valueOf(RxQpCount); i = i + 1) begin
         Bool ordered = !lastBarrierValid[i]
-            || rxPsnAtOrAfter(checked.flag.barrierPsn, lastBarrier[i]);
+            || rxOrderedPsnAtOrAfter(checked.flag.barrierPsn, lastBarrier[i]);
         rule rejectInvalidOrder(running && !failed && addressFits
                 && checked.qp == fromInteger(i) && !ordered);
-            checkedQ.deq;
-            errorQ.enq(RxError{qpn:checked.flag.qpn, psn:checked.flag.barrierPsn,
+            admissionQ.deq;
+            recordError(RxError{qpn:checked.flag.qpn, psn:checked.flag.barrierPsn,
                 code:RX_ORDERED_BAD_FLAG});
             failed <= True;
         endrule
         rule admitOrderedFlag(running && !failed && addressFits
                 && checked.qp == fromInteger(i) && ordered && orderedQ[i].notFull);
-            checkedQ.deq;
+            admissionQ.deq;
             orderedQ[i].enq(RxOrderedEntry{orderedSeq:nextOrderedSeq,
                 qpn:checked.flag.qpn, barrierPsn:checked.flag.barrierPsn,
                 dmaAddr:truncate(checked.physical), value:checked.flag.value});
@@ -264,8 +305,8 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
         endrule
         rule rejectOrderedOverflow(running && !failed && addressFits
                 && checked.qp == fromInteger(i) && ordered && !orderedQ[i].notFull);
-            checkedQ.deq;
-            errorQ.enq(RxError{qpn:checked.flag.qpn, psn:checked.flag.barrierPsn,
+            admissionQ.deq;
+            recordError(RxError{qpn:checked.flag.qpn, psn:checked.flag.barrierPsn,
                 code:RX_ORDERED_QUEUE_FULL});
             failed <= True;
         endrule
@@ -274,7 +315,7 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
         rule selectEligibleFlag(running && !failed && !selectedValid
                 && !flagOutstanding && selectionCursor == fromInteger(i)
                 && orderedQ[i].notEmpty
-                && rxPsnAtOrAfter(dmaAck[i], orderedQ[i].first.barrierPsn));
+                && rxOrderedPsnAtOrAfter(dmaAck[i], orderedQ[i].first.barrierPsn));
             selectedEntry <= orderedQ[i].first;
             selectedQp <= fromInteger(i);
             selectedNextGrant <= rxOrderedIncrement(grantLimit[i]);
@@ -289,7 +330,7 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
         rule skipBlockedQp(running && !failed && !selectedValid
                 && !flagOutstanding && selectionCursor == fromInteger(i)
                 && orderedQ[i].notEmpty
-                && !rxPsnAtOrAfter(dmaAck[i], orderedQ[i].first.barrierPsn));
+                && !rxOrderedPsnAtOrAfter(dmaAck[i], orderedQ[i].first.barrierPsn));
             selectionCursor <= fromInteger((i + 1) % valueOf(RxQpCount));
         endrule
     end
@@ -305,13 +346,13 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
                 || flagResponseQ.first.epoch != currentEpoch));
         let response = flagResponseQ.first;
         flagResponseQ.deq;
-        errorQ.enq(RxError{qpn:selectedEntry.qpn, psn:selectedEntry.barrierPsn,
+        recordError(RxError{qpn:selectedEntry.qpn, psn:selectedEntry.barrierPsn,
             code:response.success ? RX_FLAG_DMA_BAD_RESPONSE : RX_FLAG_DMA_FAILED});
         failed <= True;
     endrule
     rule rejectStaleFlagResponse(running && !failed && !flagOutstanding);
         flagResponseQ.deq;
-        errorQ.enq(RxError{qpn:0, psn:0, code:RX_FLAG_DMA_BAD_RESPONSE});
+        recordError(RxError{qpn:0, psn:0, code:RX_FLAG_DMA_BAD_RESPONSE});
         failed <= True;
     endrule
 

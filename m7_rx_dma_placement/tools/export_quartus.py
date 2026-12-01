@@ -74,7 +74,8 @@ def collect_sources(bsc: Path, bdir: Path, vdir: Path, top: str) -> dict[str, Pa
     return sources
 
 
-def publish_bundle(output: Path, sources: dict[str, Path], top: str) -> None:
+def publish_bundle(output: Path, sources: dict[str, Path], top: str,
+                   fifo_logic: bool = False, benchmark: bool = False) -> None:
     # 仅替换本工具生成的目录；拒绝把源码目录误当作 --output 删除。
     if output.is_symlink() or (output.exists() and not output.is_dir()):
         raise RuntimeError(f"输出必须是普通目录：{output}")
@@ -94,6 +95,30 @@ def publish_bundle(output: Path, sources: dict[str, Path], top: str) -> None:
         names = sorted(sources)
         for name in names:
             shutil.copy2(sources[name], rtl / name)
+        if fifo_logic:
+            fifo = rtl / "SizedFIFO.v"
+            text, count = re.subn(
+                r"(?m)^(\s*)(reg\s+\[p1width\s*-\s*1\s*:\s*0\]\s+arr\[)",
+                r'\1(* ramstyle = "logic" *) \2', fifo.read_text())
+            if count != 1:
+                raise RuntimeError("Unrecognized SizedFIFO array declaration")
+            fifo.write_text(text)
+        if benchmark:
+            text = (rtl / f"{top}.v").read_text()
+            ports = re.findall(r"^\s*(input|output)\s+(?:\[(\d+)\s*:\s*(\d+)\]\s*)?(\w+)\s*;", text, re.M)
+            if not ports or not any(p[3] == "RST_N" for p in ports):
+                raise RuntimeError("Unrecognized benchmark port declarations")
+            declarations = [f"    {direction} " + (f"[{msb}:{lsb}] " if msb else "") + f"{name};"
+                            for direction, msb, lsb, name in ports]
+            connections = ",\n".join(f"        .{name}({'reset_n_q' if name == 'RST_N' else name})"
+                                        for _, _, _, name in ports)
+            wrapper = ("module m7_core_benchmark(" + ", ".join(p[3] for p in ports) + ");\n"
+                       + "\n".join(declarations)
+                       + '\n    (* preserve *) reg reset_n_q;\n'
+                       + "    always @(posedge CLK) reset_n_q <= RST_N;\n"
+                       + f"    {top} dut(\n{connections}\n    );\nendmodule\n")
+            (rtl / "m7_core_benchmark.v").write_text(wrapper, encoding="ascii")
+            names.append("m7_core_benchmark.v")
         (staging / "m7.f").write_text(
             "".join(f"rtl/{name}\n" for name in names), encoding="ascii"
         )
@@ -119,6 +144,8 @@ def main() -> int:
     parser.add_argument("--vdir", required=True, type=Path, help="BSC 生成 .v 的目录")
     parser.add_argument("--top", required=True, help="只导出这个已生成模块的闭包")
     parser.add_argument("--output", required=True, type=Path, help="输出 rtl/、m7.f、m7.qip")
+    parser.add_argument("--fifo-logic", action="store_true", help="Map private shallow FIFO arrays to logic")
+    parser.add_argument("--benchmark", action="store_true", help="Add a registered-reset native core wrapper")
     args = parser.parse_args()
     try:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", args.top):
@@ -129,7 +156,7 @@ def main() -> int:
             executable_path(args.bsc), args.bdir.expanduser().resolve(),
             args.vdir.expanduser().resolve(), args.top,
         )
-        publish_bundle(output, sources, args.top)
+        publish_bundle(output, sources, args.top, args.fifo_logic, args.benchmark)
     except (OSError, RuntimeError) as error:
         print(f"错误：{error}", file=sys.stderr)
         return 1

@@ -67,3 +67,27 @@ quartus-project quartus-fit: quartus-rtl
 
 quartus-sta:
 	$(QUARTUS_STA) -t tools/report_sta.tcl $(abspath $(QUARTUS_WORK_DIR)) $(QUARTUS_MODE)
+
+TIMING_RUN_ROOT ?= build/timing-iterations
+.PHONY: test-exported timing-iteration
+# Simulate exactly the exported files consumed by Quartus, not library substitutes.
+test-exported: quartus-rtl
+	TMPDIR=/tmp TMP=/tmp TEMP=/tmp SIM=$(SIM) BSC=$(BSC) \
+		PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
+		$(PYTHON) -m openrdma_flow_tb.sim.runner --project-root $(CURDIR) \
+		--config $(CURDIR)/cocotb/synth_config.py --target exported --suite short
+	$(PYTHON) tools/check_results.py build/cocotb-exported/$(SIM)/results-exported-short.xml
+
+.PHONY: test-psn-compare
+test-psn-compare: preflight
+	mkdir -p build/psn-compare
+	$(BSC) $(BSC_FLAGS) -sim -p $(BSC_PATH) -bdir build/psn-compare \
+		-simdir build/psn-compare -info-dir build/psn-compare \
+		-g mkTestRxOrderedPsnCompare tb/TestRxOrderedPsnCompare.bsv
+	$(BSC) -sim -p $(BSC_PATH) -bdir build/psn-compare -simdir build/psn-compare \
+		-e mkTestRxOrderedPsnCompare -o build/psn-compare/test-psn-compare
+	build/psn-compare/test-psn-compare
+
+timing-iteration:
+	$(PYTHON) tools/timing_iteration.py --family "$(QUARTUS_FAMILY)" \
+		--device "$(QUARTUS_DEVICE)" --seed "$(QUARTUS_SEED)" --run-root "$(TIMING_RUN_ROOT)"

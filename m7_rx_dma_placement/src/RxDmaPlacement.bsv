@@ -34,6 +34,9 @@ interface RxDmaLaneIfc;
     method Bool faulted;
 endinterface
 
+// Separate lane scheduling domains keep broadcast configuration readiness
+// from becoming a cross-lane combinational control network.
+(* synthesize *)
 module mkRxDmaLane#(RxLaneId lane)(RxDmaLaneIfc);
     FIFOF#(RxAdmittedPacket) admittedQ <- mkSizedFIFOF(rxDmaLaneQueueDepth);
     FIFOF#(RxDmaWriteRequest) requestQ <- mkFIFOF;
@@ -276,21 +279,39 @@ module mkRxDmaPlacement(RxDmaPlacementIfc);
         lanes[i] <- mkRxDmaLane(fromInteger(i));
     FIFOF#(RxDmaRetire) retireQ <- mkSizedFIFOF(rxDmaRetireQueueDepth);
     Reg#(RxGlobalSeq) head <- mkReg(0);
+    Reg#(Bool) retireSelected <- mkReg(False);
+    Reg#(RxLaneId) retireLane <- mkRegU;
+    Reg#(Bool) retirePending <- mkReg(False);
+    Reg#(RxDmaRetire) retireValue <- mkRegU;
 
     // 故障聚合：任意 lane 故障则 anyFault 为真。
     Bool anyFault = False;
     for (Integer i = 0; i < valueOf(RxLaneCount); i = i + 1)
         anyFault = anyFault || lanes[i].faulted;
 
-    // 按 globalSeq 顺序从各 lane 的 completedOut 中取出退休信号，放入顶层 retireQ。
+    // Compare/select, capture/dequeue and FIFO commit are separate stages.
+    // The lane FIFO head cannot change between selection and capture: these
+    // rules are its only consumer. Faults freeze either in-flight stage.
     for (Integer i = 0; i < valueOf(RxLaneCount); i = i + 1) begin
-        rule retireCompletedLane(!anyFault && lanes[i].completedOut.notEmpty == 1
+        rule selectCompletedLane(!anyFault && !retireSelected && !retirePending
+                && lanes[i].completedOut.notEmpty == 1
                 && lanes[i].completedOut.first.globalSeq == head);
-            retireQ.enq(lanes[i].completedOut.first);
+            retireLane <= fromInteger(i);
+            retireSelected <= True;
+        endrule
+        rule captureCompletedLane(!anyFault && retireSelected && !retirePending
+                && retireLane == fromInteger(i));
+            retireValue <= lanes[i].completedOut.first;
             lanes[i].completedOut.deq;
-            head <= head + 1;
+            retireSelected <= False;
+            retirePending <= True;
         endrule
     end
+    rule commitRetire(!anyFault && retirePending);
+        retireQ.enq(retireValue);
+        head <= head + 1;
+        retirePending <= False;
+    endrule
 
     // 把顶层 4 路接口连接到各 lane，并为 admitted 添加 anyFault 条件。
     Vector#(RxLaneCount, PipeIn#(RxAdmittedPacket)) admittedInputs;

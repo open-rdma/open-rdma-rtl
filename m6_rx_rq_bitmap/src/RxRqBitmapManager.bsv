@@ -2,6 +2,7 @@ package RxRqBitmapManager;
 import Vector::*;
 import FIFOF::*;
 import RegFile::*;
+import BRAMCore::*;
 import CommonTypes::*;
 import TxTypes::*;
 import RxTypes::*;
@@ -37,8 +38,14 @@ typedef enum {
 } RxRqPhase deriving(Bits, Eq, FShow);
 
 typedef enum {
-    RQ_ADMIT, RQ_PENDING, RQ_REPLACE, RQ_DUPLICATE, RQ_OUTSIDE, RQ_FATAL
+    RQ_ADMIT = 1, RQ_PENDING = 2, RQ_REPLACE = 4,
+    RQ_DUPLICATE = 8, RQ_OUTSIDE = 16, RQ_FATAL = 32
 } RxRqDisposition deriving(Bits, Eq, FShow);
+
+// Commit guards test one registered bit rather than decoding a shared enum.
+function Bool rxRqDispositionIs(RxRqDisposition actual, RxRqDisposition expected);
+    return (pack(actual) & pack(expected)) != 0;
+endfunction
 
 typedef enum { RQ_SCAN_SKIP, RQ_SCAN_AGE, RQ_SCAN_REQUEUE, RQ_SCAN_TIMEOUT }
     RxRqScanDisposition deriving(Bits, Eq, FShow);
@@ -65,13 +72,16 @@ interface RxRqBitmapManagerIfc;
     interface PipeOut#(RxError) errorOut;
 endinterface
 
+// Every disposition write stores one enum constant; commit is unreachable before
+// that write. Expose the one-hot invariant to BSC's scheduler (-check-assert).
+(* mutually_exclusive = "commitAdmit, commitPending, commitReplace, commitDuplicate, commitOutside, commitFatal" *)
 module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
     Reg#(Bool) running <- mkReg(False);
     Reg#(Bool) failed <- mkReg(False);
     Vector#(RxQpCount, Reg#(RxQpConfig)) cfgs <- replicateM(mkReg(unpack(0)));
     Vector#(RxQpCount, Reg#(RxRqState)) states <- replicateM(mkReg(unpack(0)));
     Vector#(RxQpCount, Reg#(Bit#(RxWindowSize))) pendingValid <- replicateM(mkReg(0));
-    RegFile#(RxPendingIndex, RxParsedPacket) pendingPackets <- mkRegFileFull;
+    BRAM_PORT#(RxPendingIndex, RxParsedPacket) pendingPackets <- mkBRAMCore1(64, False);
     RegFile#(RxPendingIndex, RxPendingAge) pendingAge <- mkRegFileFull;
     Vector#(RxLaneCount, FIFOF#(RxParsedPacket)) inputQ <- replicateM(mkSizedFIFOF(rxRqInputQueueDepth));
     FIFOF#(RxParsedPacket) ingressQ <- mkSizedFIFOF(rxRqIngressQueueDepth);
@@ -90,6 +100,7 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
 
     // 全局仅一项状态事务在途。扫描也占用这个槽，避免旧 QP snapshot 覆盖新状态。
     Reg#(RxParsedPacket) packetReg <- mkRegU;
+    Reg#(RxParsedPacket) scanPacketReg <- mkRegU;
     Reg#(RxQpIndex) qpReg <- mkRegU;
     Reg#(Bool) uniqueQp <- mkRegU;
     Reg#(RxQpConfig) cfgReg <- mkRegU;
@@ -214,13 +225,14 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
             stateReg <= state;
             nextPsnReg <= state.ackPsn + 1;
             pendingBitsReg <= pendingValid[qpReg];
-            RxWindowIndex ring = truncate(packetReg.psn);
-            existingPendingReg <= pendingPackets.sub({qpReg, ring});
+            pendingPackets.put(False, {qpReg, truncate(packetReg.psn)}, unpack(0));
             phase <= RQ_CLASSIFY;
         end
     endrule
 
     rule classifyCandidate(running && !failed && phase == RQ_CLASSIFY);
+        // The load phase issued the single-port read one cycle earlier.
+        existingPendingReg <= pendingPackets.read;
         let packet = packetReg;
         let state = stateReg;
         TxPsn offset = packet.psn - nextPsnReg;
@@ -230,28 +242,32 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
         Bool duplicate = inWindow && state.receiveBitmap[bitmapIndex] == 1;
         Bool pendingDuplicate = inWindow && pendingBitsReg[ring] == 1;
         bitmapIndexReg <= bitmapIndex;
+        // Scratch context is unused for discarded packets. Sampling it for all
+        // classifications keeps the subtract/window checks off wide enables.
+        Bool establishing = !state.contextValid && packet.first
+            && packet.psn == nextPsnReg;
+        establishingReg <= establishing;
+        contextStartReg <= establishing ? packet.psn : state.startPsn;
+        contextAddrReg <= establishing ? packet.remoteAddr : state.remoteAddr;
+        contextRkeyReg <= establishing ? packet.rkey : state.rkey;
+        contextBytesReg <= establishing ? packet.messageBytes : state.messageBytes;
+        RxRqDisposition classified = RQ_ADMIT;
         if (pendingDuplicate && packet.first) begin
-            disposition <= RQ_REPLACE;
+            classified = RQ_REPLACE;
             phase <= RQ_COMMIT;
         end
         else if (rxPsnBefore(packet.psn, nextPsnReg) || duplicate || pendingDuplicate) begin
-            disposition <= RQ_DUPLICATE;
+            classified = RQ_DUPLICATE;
             phase <= RQ_COMMIT;
         end
         else if (!inWindow) begin
-            disposition <= RQ_OUTSIDE;
+            classified = RQ_OUTSIDE;
             phase <= RQ_COMMIT;
         end
         else begin
-            Bool establishing = !state.contextValid && packet.first
-                && packet.psn == nextPsnReg;
-            establishingReg <= establishing;
-            contextStartReg <= establishing ? packet.psn : state.startPsn;
-            contextAddrReg <= establishing ? packet.remoteAddr : state.remoteAddr;
-            contextRkeyReg <= establishing ? packet.rkey : state.rkey;
-            contextBytesReg <= establishing ? packet.messageBytes : state.messageBytes;
             phase <= RQ_COUNT;
         end
+        disposition <= classified;
     endrule
 
     rule prepareCount(running && !failed && phase == RQ_COUNT);
@@ -436,50 +452,50 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
     endrule
 
     // 每个分支只依赖它实际要写的队列；状态和所有相关输出在同一拍原子提交。
-    rule commitAdmit(running && !failed && phase == RQ_COMMIT && disposition == RQ_ADMIT);
+    rule commitAdmit(running && !failed && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_ADMIT));
         admittedRouteQ.enq(preparedAdmitted);
         feedbackQ.enq(preparedFeedback);
         states[qpReg] <= preparedState;
         globalSeq <= nextSeqReg;
         finishCandidate;
     endrule
-    rule commitPending(running && !failed && phase == RQ_COMMIT && disposition == RQ_PENDING);
+    rule commitPending(running && !failed && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_PENDING));
         RxWindowIndex ring = truncate(packetReg.psn);
-        pendingPackets.upd({qpReg, ring}, packetReg);
+        pendingPackets.put(True, {qpReg, ring}, packetReg);
         pendingAge.upd({qpReg, ring}, 0);
         Bit#(RxWindowSize) bits = pendingBitsReg;
         bits[ring] = 1;
         pendingValid[qpReg] <= bits;
         finishCandidate;
     endrule
-    rule commitReplace(running && !failed && phase == RQ_COMMIT && disposition == RQ_REPLACE);
+    rule commitReplace(running && !failed && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_REPLACE));
         RxWindowIndex ring = truncate(packetReg.psn);
         releaseRouteQ.enq(RxBufferRelease{tag:existingPendingReg.payloadTag});
-        pendingPackets.upd({qpReg, ring}, packetReg);
+        pendingPackets.put(True, {qpReg, ring}, packetReg);
         pendingAge.upd({qpReg, ring}, 0);
         finishCandidate;
     endrule
-    rule commitDuplicate(running && !failed && phase == RQ_COMMIT && disposition == RQ_DUPLICATE);
+    rule commitDuplicate(running && !failed && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_DUPLICATE));
         releaseRouteQ.enq(RxBufferRelease{tag:packetReg.payloadTag});
         feedbackQ.enq(rxFeedbackSnapshot(cfgReg, stateReg, packetReg.psn, False));
         finishCandidate;
     endrule
-    rule commitOutside(running && !failed && phase == RQ_COMMIT && disposition == RQ_OUTSIDE);
+    rule commitOutside(running && !failed && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_OUTSIDE));
         releaseRouteQ.enq(RxBufferRelease{tag:packetReg.payloadTag});
         feedbackQ.enq(rxFeedbackSnapshot(cfgReg, stateReg, packetReg.psn, True));
         errorQ.enq(RxError{qpn:packetReg.qpn, psn:packetReg.psn, code:RX_OUT_OF_WINDOW});
         finishCandidate;
     endrule
-    rule commitFatal(running && !failed && phase == RQ_COMMIT && disposition == RQ_FATAL);
+    rule commitFatal(running && !failed && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_FATAL));
         releaseRouteQ.enq(RxBufferRelease{tag:packetReg.payloadTag});
         errorQ.enq(RxError{qpn:packetReg.qpn, psn:packetReg.psn, code:fatalCode});
         failed <= True;
         finishCandidate;
     endrule
 
-    // RegFile 仍是异步读，但读出与判定之间有真实寄存器；不宣称它已推导为 BRAM。
+    // Synchronous packet read uses the existing SELECT -> CHECK boundary.
     rule selectPending(running && !failed && resolvePhase && phase == RQ_IDLE && pendingExists);
-        packetReg <= pendingPackets.sub({pendingScanQp, pendingScanIndex});
+        pendingPackets.put(False, {pendingScanQp, pendingScanIndex}, unpack(0));
         scanAgeReg <= pendingAge.sub({pendingScanQp, pendingScanIndex});
         scanValidReg <= pendingValid[pendingScanQp][pendingScanIndex] == 1;
         stateReg <= states[pendingScanQp];
@@ -487,11 +503,13 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
         phase <= RQ_SCAN_CHECK;
     endrule
     rule checkPending(running && !failed && phase == RQ_SCAN_CHECK);
-        TxPsn index = packetReg.psn - stateReg.startPsn;
+        let scanPacket = pendingPackets.read;
+        scanPacketReg <= scanPacket;
+        TxPsn index = scanPacket.psn - stateReg.startPsn;
         Bool belongs = stateReg.contextValid && index[23] == 0
-            && rxPsnAtOrAfter(stateReg.lastPsn, packetReg.psn);
-        Bool starts = !stateReg.contextValid && packetReg.first
-            && packetReg.psn == stateReg.ackPsn + 1;
+            && rxPsnAtOrAfter(stateReg.lastPsn, scanPacket.psn);
+        Bool starts = !stateReg.contextValid && scanPacket.first
+            && scanPacket.psn == stateReg.ackPsn + 1;
         if (!scanValidReg) scanDisposition <= RQ_SCAN_SKIP;
         else if (belongs || starts) scanDisposition <= RQ_SCAN_REQUEUE;
         else if (scanAgeReg == fromInteger(rxPendingMaxAge)) scanDisposition <= RQ_SCAN_TIMEOUT;
@@ -499,16 +517,16 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
         phase <= RQ_SCAN_COMMIT;
     endrule
     rule requeuePending(running && !failed && phase == RQ_SCAN_COMMIT && scanDisposition == RQ_SCAN_REQUEUE);
-        ingressQ.enq(packetReg);
+        ingressQ.enq(scanPacketReg);
         Bit#(RxWindowSize) bits = pendingValid[pendingScanQp];
         bits[pendingScanIndex] = 0;
         pendingValid[pendingScanQp] <= bits;
         finishScan;
     endrule
     rule timeoutPending(running && !failed && phase == RQ_SCAN_COMMIT && scanDisposition == RQ_SCAN_TIMEOUT);
-        releaseRouteQ.enq(RxBufferRelease{tag:packetReg.payloadTag});
-        feedbackQ.enq(rxFeedbackSnapshot(cfgReg, stateReg, packetReg.psn, True));
-        errorQ.enq(RxError{qpn:packetReg.qpn, psn:packetReg.psn, code:RX_PENDING_TIMEOUT});
+        releaseRouteQ.enq(RxBufferRelease{tag:scanPacketReg.payloadTag});
+        feedbackQ.enq(rxFeedbackSnapshot(cfgReg, stateReg, scanPacketReg.psn, True));
+        errorQ.enq(RxError{qpn:scanPacketReg.qpn, psn:scanPacketReg.psn, code:RX_PENDING_TIMEOUT});
         Bit#(RxWindowSize) bits = pendingValid[pendingScanQp];
         bits[pendingScanIndex] = 0;
         pendingValid[pendingScanQp] <= bits;

@@ -37,17 +37,21 @@ set original_dir [pwd]
 set opened 0
 set project_name m7_quartus
 set failed [catch {
+    if {[file exists $workdir] && [llength [glob -nocomplain -directory $workdir *]] > 0} {
+        error "Refusing to overwrite a nonempty Quartus work directory: $workdir"
+    }
     file mkdir $workdir
+    file copy $sdc [file join $workdir m7_400mhz.sdc]
     cd $workdir
-    project_new $project_name -overwrite
+    project_new $project_name
     set opened 1
     set_global_assignment -name FAMILY $family
     set_global_assignment -name DEVICE $device
     set_global_assignment -name TOP_LEVEL_ENTITY mkM7QuartusTop
     set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
-    set_global_assignment -name NUM_PARALLEL_PROCESSORS ALL
+    set_global_assignment -name NUM_PARALLEL_PROCESSORS 8
     set_global_assignment -name QIP_FILE $qip
-    set_global_assignment -name SDC_FILE $sdc
+    set_global_assignment -name SDC_FILE m7_400mhz.sdc
     export_assignments
 
     switch -- $stage {

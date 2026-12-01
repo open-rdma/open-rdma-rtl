@@ -42,8 +42,22 @@ def main() -> None:
     # 只更新明确列出的生成物，不递归删除用户指定目录。
     (output / "rtl").mkdir(parents=True, exist_ok=True)
     for source in sources:
-        shutil.copy2(source, output / "rtl" / source.name)
-    for name in ("m6_400mhz.sdc", "run_quartus.tcl", "report_timing.tcl"):
+        # BSC's generic BRAM1 does not infer block RAM in Quartus 25.1.
+        # Use the supported Altera implementation for hardware; write-cycle
+        # output differs from the generic model and is never consumed by M6.
+        if source.name == "BRAM1.v":
+            source = library / "Verilog.Quartus" / source.name
+            if not source.is_file():
+                raise RuntimeError("Missing BSC Quartus BRAM1 implementation")
+        destination = output / "rtl" / source.name
+        if source.name == "BRAM1.v":
+            # clocken0/1 are tied high. NORMAL is equivalent to BYPASS here
+            # and accepted by the installed Altera functional RAM model.
+            text = source.read_text().replace('("BYPASS")', '("NORMAL")')
+            destination.write_text(text)
+        else:
+            shutil.copy2(source, destination)
+    for name in ("m6_400mhz.sdc", "m6_core_400mhz.sdc", "run_quartus.tcl", "report_timing.tcl"):
         shutil.copy2(module / "quartus" / name, output / name)
     ordered = sorted(names)
     (output / "m6.f").write_text("".join(f"rtl/{name}\n" for name in ordered))

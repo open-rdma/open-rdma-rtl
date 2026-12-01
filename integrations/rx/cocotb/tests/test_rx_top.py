@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import partial
+
 import cocotb
 from cocotb.triggers import RisingEdge, with_timeout
 
@@ -42,17 +44,27 @@ class RxTopTB:
         self.clock = dut.CLK
         self.configure_epoch = ActionMethod(dut, "configureEpoch", self.clock)
         self.configure_network = ActionMethod(dut, "configureNetwork", self.clock)
-        self.configure_qp = [ActionMethod(dut, f"configure{i}", self.clock) for i in range(4)]
+        native = hasattr(dut, "configureQp_index")
+        if native:
+            configure = ActionMethod(dut, "configureQp", self.clock)
+            self.configure_qp = [partial(configure, index=i) for i in range(4)]
+            dut.configureQp_index.value = 0
+            dut.receiveProgress_index.value = 0
+            dut.dmaAckPsn_index.value = 0
+            self.progress = partial(ValueMethod(dut, "receiveProgress", self.clock), index=0)
+            self.dma_ack = partial(ValueMethod(dut, "dmaAckPsn", self.clock), index=0)
+        else:
+            self.configure_qp = [ActionMethod(dut, f"configure{i}", self.clock) for i in range(4)]
+            self.progress = ValueMethod(dut, "progress0", self.clock)
+            self.dma_ack = ValueMethod(dut, "dmaAckPsn0", self.clock)
         self.start_method = ActionMethod(dut, "start", self.clock)
-        self.progress = ValueMethod(dut, "progress0", self.clock)
-        self.dma_ack = ValueMethod(dut, "dmaAckPsn0", self.clock)
         self.next_seq = ValueMethod(dut, "nextGlobalSeq", self.clock)
         self.retire_head = ValueMethod(dut, "retireHead", self.clock)
         self.fault = ValueMethod(dut, "faulted", self.clock)
-        self.inputs = [PipeIn(dut, f"lane{i}In", self.clock) for i in range(4)]
-        self.requests = [PipeOut(dut, f"lane{i}DmaRequest", self.clock) for i in range(4)]
-        self.payloads = [PipeOut(dut, f"lane{i}DmaPayload", self.clock) for i in range(4)]
-        self.completions = [PipeIn(dut, f"lane{i}DmaCompletion", self.clock) for i in range(4)]
+        self.inputs = [PipeIn(dut, f"ports_{i}" if native else f"lane{i}In", self.clock) for i in range(4)]
+        self.requests = [PipeOut(dut, f"dmaRequests_{i}" if native else f"lane{i}DmaRequest", self.clock) for i in range(4)]
+        self.payloads = [PipeOut(dut, f"dmaPayloads_{i}" if native else f"lane{i}DmaPayload", self.clock) for i in range(4)]
+        self.completions = [PipeIn(dut, f"dmaCompletions_{i}" if native else f"lane{i}DmaCompletion", self.clock) for i in range(4)]
         self.ordered_flags = PipeIn(dut, "orderedFlagIn", self.clock)
         self.flag_requests = PipeOut(dut, "flagDmaRequest", self.clock)
         self.flag_responses = PipeIn(dut, "flagDmaResponse", self.clock)

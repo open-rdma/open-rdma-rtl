@@ -39,9 +39,13 @@ set_global_assignment -name DEVICE $device
 set_global_assignment -name TOP_LEVEL_ENTITY mkRxOrderedQueueSynth
 set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
 set_global_assignment -name SEED $seed
+set_global_assignment -name NUM_PARALLEL_PROCESSORS 8
 set_global_assignment -name QIP_FILE $qip
-set_global_assignment -name SDC_FILE [file join $here .. quartus m8_400mhz.sdc]
+# Freeze constraints with the project so later source edits cannot alter a run.
+file copy -force [file join $here .. quartus m8_400mhz.sdc] m8_400mhz.sdc
 if {$mode eq "virtual"} {
+    file copy -force [file join $here .. quartus m8_core_400mhz.sdc] m8_core_400mhz.sdc
+    set_global_assignment -name SDC_FILE m8_core_400mhz.sdc
     # 仅把测试数据口虚拟化，保留真实的 CLK/RST_N；不切断核心时序路径。
     foreach port {cmd_valid cmd_ready rsp_valid rsp_ready faulted} {
         set_instance_assignment -name VIRTUAL_PIN ON -to $port
@@ -52,6 +56,7 @@ if {$mode eq "virtual"} {
         }
     }
 } else {
+    set_global_assignment -name SDC_FILE m8_400mhz.sdc
     source $board_qsf
     set_global_assignment -name SDC_FILE $board_sdc
 }

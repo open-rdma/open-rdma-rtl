@@ -6,8 +6,8 @@ from cocotb.triggers import RisingEdge, with_timeout
 
 from openrdma_flow_tb.cocotb_bsv import ActionMethod, ActionValueMethod
 from openrdma_flow_tb.rx.bfm.common import reset_dut
-from openrdma_flow_tb.rx.model.types import RxAdmittedPacket, RxFeedback, RxReceiveProgress
-from openrdma_flow_tb.rx.model.wire import OP_WRITE_ONLY
+from openrdma_flow_tb.rx.model.types import RxAdmittedPacket, RxBufferRelease, RxFeedback, RxReceiveProgress
+from openrdma_flow_tb.rx.model.wire import OP_WRITE_FIRST, OP_WRITE_LAST, OP_WRITE_MIDDLE, OP_WRITE_ONLY
 from tests.m6.test_rq_bitmap import RKEY, parsed, qp_config
 
 
@@ -140,3 +140,70 @@ async def test_narrow_full_core_input_busy_can_still_drain(dut):
     assert (await tb.snapshot(0x35) & ((1 << 64) - 1)) == accepted
     assert await tb.command(0x30) == 2
     assert await tb.command(0x32) == 2
+
+
+@cocotb.test()
+async def test_narrow_pending_ram_requeue_and_replacement(dut):
+    """Exercise actual pending RAM writes/reads, not just empty-RAM lookups."""
+    tb = NarrowTB(dut)
+    await reset_dut(dut)
+    await tb.initialize()
+
+    async def inject(packet):
+        await tb.stage(packet)
+        assert await tb.command(0x20, int(packet.lane)) == 0
+
+    async def pop(opcode, lane=0):
+        async def wait_item():
+            while True:
+                status = await tb.command(opcode, lane)
+                if status == 0:
+                    return await tb.read_snapshot()
+                assert status == 2
+        return await with_timeout(wait_item(), 20_000, "ns")
+
+    middle = parsed(1, 101, OP_WRITE_MIDDLE, 244, generation=3)
+    last = parsed(2, 102, OP_WRITE_LAST, 28, generation=4)
+    await inject(middle)
+    await inject(last)
+    assert await tb.command(0x30, 1) == 2
+    assert await tb.command(0x30, 2) == 2
+    first = parsed(0, 100, OP_WRITE_FIRST, 228, remote_addr=0x2000,
+                   rkey=RKEY, message_bytes=500, generation=2)
+    await inject(first)
+    admitted = [RxAdmittedPacket.unpack(await pop(0x30, lane)) for lane in range(3)]
+    for packet, original, address in zip(admitted, (first, middle, last), (0x9000, 0x90E4, 0x91D8)):
+        assert int(packet.psn) == int(original.psn)
+        assert int(packet.payloadTag.pack()) == int(original.payloadTag.pack())
+        assert int(packet.payloadBytes) == int(original.payloadBytes)
+        assert int(packet.dmaAddr) == address
+    assert {int(packet.globalSeq) for packet in admitted} == {0, 1, 2}
+    feedback = [RxFeedback.unpack(await pop(0x32)) for _ in range(3)]
+    assert int(feedback[-1].ackPsn) == 102
+    assert await tb.command(0x33) == 2
+    assert (await tb.snapshot(0x35) & ((1 << 64) - 1)) == 3
+
+    # Reset leaves RAM contents intact: valid bits must hide every old slot.
+    dut.RST_N.value = 0
+    for _ in range(4):
+        await RisingEdge(dut.CLK)
+    dut.RST_N.value = 1
+    for _ in range(4):
+        await RisingEdge(dut.CLK)
+    await tb.initialize()
+    poison = parsed(1, 100, OP_WRITE_MIDDLE, 244, generation=7)
+    await inject(poison)
+    for _ in range(16):
+        await RisingEdge(dut.CLK)
+    replacement = parsed(0, 100, OP_WRITE_FIRST, 228, remote_addr=0x2000,
+                         rkey=RKEY, message_bytes=500, generation=8)
+    await inject(replacement)
+    release = RxBufferRelease.unpack(await pop(0x31, 1))
+    assert int(release.tag.pack()) == int(poison.payloadTag.pack())
+    admitted_first = RxAdmittedPacket.unpack(await pop(0x30))
+    assert int(admitted_first.payloadTag.pack()) == int(replacement.payloadTag.pack())
+    assert int(admitted_first.globalSeq) == 0
+    assert int(admitted_first.psn) == 100
+    assert int(admitted_first.dmaAddr) == 0x9000
+    assert await tb.command(0x33) == 2
+    assert ((await tb.snapshot(0x35) >> 64) & 1) == 0

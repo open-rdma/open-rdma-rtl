@@ -24,7 +24,7 @@ TIMING_FILE := synth/RxPacketParserTimingTop.bsv
 QUARTUS_SH ?= quartus_sh
 QUARTUS_STA ?= quartus_sta
 QUARTUS_FAMILY ?= Agilex 7
-QUARTUS_DEVICE ?= AGIB027R31B1E2VR0
+QUARTUS_DEVICE ?= AGIB027R29A1E2VC
 # virtual 检查 IP；physical 包含真实 GPIO，不能混用签核结论。
 QUARTUS_IO_MODE ?= virtual
 TIMING_BUILD ?= build/timing

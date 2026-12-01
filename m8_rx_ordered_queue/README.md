@@ -6,13 +6,13 @@
 
 低引脚生产测试顶层为 **`mkRxOrderedQueueSynth`**。它把所有宽接口转换为 32-bit 多拍命令/响应，总计 **71 个端口位**，不是只保留几个常量输入的空壳。
 
-400 MHz 对应 2.500 ns。以下优化消除了已识别的长组合结构，但 **BSV 编译、RTL lint 和 cocotb 都不能证明 400 MHz 时序通过**。必须在实际 FPGA 型号、speed grade、Quartus 版本、约束和布局布线条件下检查 post-fit TimeQuest；本模块没有预选器件，也没有提供已通过某器件 400 MHz 的结论。
+400 MHz 对应 2.500 ns。BSV 编译、RTL lint 和 cocotb 都不能证明时序通过，必须检查实际器件与约束下的 post-fit TimeQuest。2026-11-30 已在 **Agilex 7 / AGIB027R29A1E2VC、Quartus Pro 25.1.0 Build 129（Patch 0.36 SC）、seed 1** 上完成核心 benchmark：5 个工作角通过，最差 restricted Fmax **403.71 MHz**，setup **+0.023 ns**，hold **+0.004 ns**。这是本次虚拟测试口约束下的结果，不是板级 I/O 或实际板上时钟测量结论；其他 seed/版本/集成布局必须重新验收。
 
 ## 时序结构调整
 
 原入口同拍完成 4 QP 匹配、PSN 顺序检查、65/66-bit 地址减加比较和错误归约；原 request deq 还串接动态 QP grant mux、64-bit 递增和写回。
 
-现入口按以下六步提交，前五步间各有深度 2 的普通 FIFO：
+现入口按以下七步提交，前六步间各有深度 2 的普通 FIFO：
 
 | 步骤 | 运算 |
 |---|---|
@@ -21,16 +21,19 @@
 | offset high | 高 32-bit 减法、权限/key/对齐检查 |
 | address low | PA 与 exclusive end 的低 32-bit 加法 |
 | address high | 高 32-bit 加法，保留 65-bit 进位 |
-| commit | 分段范围比较、最新 lastBarrier、QP 容量检查、分配 orderedSeq |
+| range check | 分段范围比较，寄存地址有效位与最终 PA |
+| commit | 最新 lastBarrier、QP 容量检查、分配 orderedSeq |
 
-这些 FIFO 不 bypass，不形成跨级组合 ready 链。无停顿时，从入口 FIFO 队首到 QP admission 需要六次规则触发；流水增加 **10 条入口暂存容量**，不是给每 QP 增加 10 个 credit。稳态各级可以重叠运行，实际并发以 BSC schedule 为准。
+这些 FIFO 不 bypass，不形成跨级组合 ready 链。无停顿时，从入口 FIFO 队首到 QP admission 需要七次规则触发；流水增加 **12 条入口暂存容量**，不是给每 QP 增加 12 个 credit。稳态各级可以重叠运行，实际并发以 BSC schedule 为准。
 
 其他调整：
 
 - grant 在静态 QP bank 的选择阶段预计算并寄存，request deq 只提交结果；通过 RWire 向静态 bank 写回，不在握手路径中动态选择并加一。
 - 64-bit 单调计数器用 16-bit 分段递增与并行 carry 条件，不缩短编号位宽。
+- PSN 顺序判断用 8/8/7-bit 分段借位与最高位组合，保持 24-bit 模减法符号语义（包括恰好半圈时拒绝）。`test-psn-compare` 在 BSV/Bluesim 中对照公共参考函数检查 1,049,600 组边界/伪随机输入，每轮时序迭代自动运行。
 - 配置/部分 datapath 使用无复位寄存器，由已复位的有效位保护，减小 reset 扇出；未配置的 QP 不会参与匹配。
 - 正常 retire 的含 CQE/不含 CQE 路径、错误 retire、成功/失败 flag response 分开，避免正常响应依赖共享错误上报路径。不带 CQE 的 retire 在 CQE 队列满时仍能前进。
+- fail-stop 错误先写 `pendingError/errorPending`，下一拍再发布到原深度 16 的 error FIFO，切断错误判定与 RAM 写数据 mux 的组合路径。fault 当拍仍锁存；错误输出增加一拍延迟。每次 reset 最多产生一条错误，发布规则在 fault 后仍可运行；正常 admission/retire 吞吐不因该级而降低。
 
 保持的语义：4 QP × 每 QP 4 entry；selected 在公开 request deq 前仍占该 QP 容量；全局单笔 flag outstanding；只有 request 被消费才增加 grant/产生 credit；lastBarrier 在最终 admission 检查并更新；CQE 在 messageComplete retire 时产生，不等待 flag response。错误后 fail-stop，恢复需复位并重新配置。
 
@@ -82,7 +85,45 @@ make -C m8_rx_ordered_queue quartus-sta QUARTUS_MODE=virtual
 
 `quartus-fit` 使用 Quartus 的 full compile（包括综合、Fitter、STA），适配本机 Pro 25.1，不调用已移除的 `quartus_map`。不是仅 Analysis & Synthesis。
 
-virtual 模式的 SDC 只创建 2.5 ns 核心时钟并推导 uncertainty，没有虚构外部 I/O 延迟。测试 I/O/RST_N 的未约束或 recovery/removal 提示必须明确保留；**virtual 模式的结果只能支持核心寄存器间时序评估，不是板级时序闭合或可直接烧板的证明**。
+virtual 模式使用 `quartus/m8_core_400mhz.sdc`，包含 2.5 ns 核心时钟及 uncertainty。外部 tester 输入（含 RST_N）至首级寄存器、末级寄存器至 tester 输出的路径显式排除；零 I/O delay 只是核心 benchmark 的边界标记，不是板级延迟契约。**任何内部寄存器间路径都不排除，命令封装也参与时序分析；外部复位释放和板级 I/O 不属于通过范围**。physical 模式不加载此 tester 边界豁免。
+
+### 可重复的自动化迭代
+
+本机工具环境示例（须使用支持 `--timing` 的新版 Verilator）：
+
+```bash
+export PATH=/home/ziheng/.local/opt/rdma-sim/bin:/home/ziheng/.local/opt/rdma-bsc-2025.01.1.Ap8SSv/bsc-2025.01.1-ubuntu-22.04/bin:$PATH
+PY=/home/ziheng/.local/opt/rdma-sim/bin/python
+make -C m8_rx_ordered_queue timing-iteration PYTHON="$PY" \
+  QUARTUS_FAMILY="Agilex 7" QUARTUS_DEVICE=AGIB027R29A1E2VC
+```
+
+每次调用执行一轮；若失败，根据该轮 full-path 报告修改 BSV 后再次执行，不自动盲改 RTL 或降低约束。流程为：
+
+1. 保存源码快照、SHA-256、工作区 diff，以独立时间戳目录和锁避免轮次混淆。
+2. Verilator/Icarus 各运行核心 13 项、生产封装 2 项、导出包 2 项测试，校验 XML，拒绝空结果、失败或跳过。
+3. 用 Icarus/Verilator 检查导出 RTL，将本轮 RTL 和 SDC 固定到独立工程。
+4. Quartus full compile（综合、布局布线、STA），seed 默认 1，最多 8 个并行处理器。
+5. 枚举所有可用工作角，检查完整顶层及 `core_*` 的 setup/hold/recovery/removal、Fmax/restricted Fmax、最小脉宽、check_timing 和未约束路径。setup/hold 没有有效路径不能通过；不存在的内部 recovery/removal 记为 N/A，不代表外部复位释放通过。
+6. 验证编译期间源码未变化，写入 `build/timing-iterations/<轮次>/result.json`；退出 0 为核心通过，2 为有效时序不通过，1 为流程/证据无效（Make 对失败 recipe 返回 2，细分状态以 JSON 为准）。
+
+每轮保存各阶段日志、测试 XML、RTL、工程、所有工作角报告及源/终点摘要。核心 benchmark 不会生成 PLL 或证明实际板上存在 400 MHz 时钟；它证明此约束下的 post-fit 核心时序能力。
+
+判定逻辑自检：`"$PY" m8_rx_ordered_queue/tools/test_timing_iteration.py`。导出 RTL 单独回归：`make -C m8_rx_ordered_queue test-exported PYTHON="$PY" SIM=icarus`。
+
+### 本次实测迭代结果（2026-11-30）
+
+同一器件、2.500 ns 约束、seed 1 的完整迭代结果：
+
+| 轮次目录（`build/timing-iterations/` 下） | 最差 restricted Fmax | 最差 setup | 判定 |
+|---|---:|---:|---|
+| `20261130-112835-238a37` | 333.67 MHz | -0.497 ns | 不通过 |
+| `20261130-114406-65316b` | 369.14 MHz | -0.209 ns | 不通过 |
+| `20261130-115822-698028` | 403.71 MHz | +0.023 ns | 核心通过 |
+
+最终证据为该轮 `result.json`、`project/output_files/m8.sta.rpt` 和 `project/reports/summary.tsv`。5 个工作角的 setup/hold 均非负，最小脉宽最差 +0.640 ns；check_timing 所有检查计数为零，未约束路径为零。内部 recovery/removal 无适用路径（N/A），不代表外部复位释放已验收。
+
+最终轮 Verilator/Icarus 各 17 项（共 34 项）全部通过，另有 1,049,600 组 BSV PSN 对照检查。最终 Fitter 使用 6,578 ALM、16,189 个逻辑寄存器、8,708 bit RAM；报告标记 Timing Models 为 Final、Device Status 为 Preliminary。setup 余量仅 23 ps、hold 仅 4 ps，不应视为跨 seed 或板级集成的余量保证。`.sof` 虽已生成，但 virtual 工程没有可直接烧板的实际 I/O 契约。
 
 ### 2. 真正引脚验证：physical 模式
 
@@ -119,9 +160,9 @@ make -C m8_rx_ordered_queue quartus-sta QUARTUS_MODE=physical
 - `build/quartus-<模式>/output_files/m8.fit.rpt`：引脚、资源、placement/Fitter 错误。
 - `.../output_files/m8.sta.rpt`：标准 multi-corner STA 结果，是最终时序验收主要依据。
 - `.../reports/clocks.rpt`：确认 `m8_clk` 周期确实为 **2.500 ns**。
-- `.../reports/{setup,hold,recovery,removal}.rpt`：查看最差路径的源/终点、逻辑与布线延迟。
-- `.../reports/unconstrained.rpt` 与 `check_timing`：发现漏掉的时钟/I/O/其他约束。
-- `.../reports/core_slack.txt`：附加脚本当前 timing corner 的核心 setup/hold 摘要；**不替代所有 corner 的完整验收**。
+- `.../reports/corner_<n>_<all_internal|core_internal>_{setup,hold,recovery,removal}.rpt`：所有工作角的源/终点、逻辑与布线延迟；physical 模式额外报告 `all_paths`。
+- `.../reports/corner_<n>_{unconstrained,check_timing}.rpt`：发现漏掉的时钟/I/O/其他约束。
+- `.../reports/summary.tsv`：所有工作角的路径 slack；`corner_<n>_fmax.rpt`、`corner_<n>_min_pulse_width.rpt` 为频率及脉宽证据。附加报告目录若已存在，脚本拒绝覆盖，应为新一轮使用新工程目录。
 
 核心评估至少要求所有适用 corner 的核心 register-to-register setup/hold 无负 slack，时钟正确且核心路径无漏约束。板级通过还要求合法 pin/bank、所有实际 I/O 已按真实契约约束、所有适用 corner 的 setup/hold/recovery/removal 等均满足。不能仅根据 Fmax Summary、某个 corner 或生成了 `.sof` 就宣布通过。
 
