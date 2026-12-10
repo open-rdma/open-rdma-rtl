@@ -62,7 +62,7 @@ interface RxTopIfc;
     interface PipeOut#(RxError) errors;
 endinterface
 
-(* synthesize *)
+(* synthesize, mutually_exclusive = "mergeBufferError0, mergeBufferError1, mergeBufferError2, mergeBufferError3, mergeParserError, mergeWindowError, mergeDmaError0, mergeDmaError1, mergeDmaError2, mergeDmaError3, mergeOrderedError" *)
 module mkRxTop(RxTopIfc);
     let buffer <- mkRxPacketBuffer;
     let parser <- mkRxPacketParser;
@@ -82,6 +82,8 @@ module mkRxTop(RxTopIfc);
                 uniqueQpn = False;
     FIFOF#(RxError) errorQ <- mkSizedFIFOF(32);
     Reg#(Bit#(11)) errorPriorityMask <- mkReg('1);
+    Reg#(Bool) errorSelected <- mkReg(False);
+    Reg#(Bit#(11)) errorSelection <- mkRegU;
     Vector#(4, Reg#(Bit#(2))) releaseCursor <- replicateM(mkReg(0));
     Bool anyFault = window.faulted || dma.faulted || ordered.faulted;
 
@@ -134,40 +136,60 @@ module mkRxTop(RxTopIfc);
         ready[10] = ordered.errorOut.notEmpty;
         return ready;
     endfunction
-    let selectedError = rxErrorGrant(errorReadyMask(), errorPriorityMask);
+    // Only these merge rules consume each source head. Hold the one-hot
+    // selection across backpressure; advance fairness only on an actual merge.
+    rule selectError(!errorSelected);
+        let grant = rxErrorGrant(errorReadyMask(), errorPriorityMask);
+        if (grant != 0) begin
+            errorSelection <= grant;
+            errorSelected <= True;
+        end
+    endrule
+    let selectedError = errorSelection;
 
-    rule mergeBufferError0(selectedError[0] == 1);
+    rule mergeBufferError0(errorSelected && selectedError[0] == 1);
         errorQ.enq(buffer.errors[0].first); buffer.errors[0].deq; errorPriorityMask <= '1 << 1;
+        errorSelected <= False;
     endrule
-    rule mergeBufferError1(selectedError[1] == 1);
+    rule mergeBufferError1(errorSelected && selectedError[1] == 1);
         errorQ.enq(buffer.errors[1].first); buffer.errors[1].deq; errorPriorityMask <= '1 << 2;
+        errorSelected <= False;
     endrule
-    rule mergeBufferError2(selectedError[2] == 1);
+    rule mergeBufferError2(errorSelected && selectedError[2] == 1);
         errorQ.enq(buffer.errors[2].first); buffer.errors[2].deq; errorPriorityMask <= '1 << 3;
+        errorSelected <= False;
     endrule
-    rule mergeBufferError3(selectedError[3] == 1);
+    rule mergeBufferError3(errorSelected && selectedError[3] == 1);
         errorQ.enq(buffer.errors[3].first); buffer.errors[3].deq; errorPriorityMask <= '1 << 4;
+        errorSelected <= False;
     endrule
-    rule mergeParserError(selectedError[4] == 1);
+    rule mergeParserError(errorSelected && selectedError[4] == 1);
         errorQ.enq(parser.errorOut.first); parser.errorOut.deq; errorPriorityMask <= '1 << 5;
+        errorSelected <= False;
     endrule
-    rule mergeWindowError(selectedError[5] == 1);
+    rule mergeWindowError(errorSelected && selectedError[5] == 1);
         errorQ.enq(window.errorOut.first); window.errorOut.deq; errorPriorityMask <= '1 << 6;
+        errorSelected <= False;
     endrule
-    rule mergeDmaError0(selectedError[6] == 1);
+    rule mergeDmaError0(errorSelected && selectedError[6] == 1);
         errorQ.enq(dma.errors[0].first); dma.errors[0].deq; errorPriorityMask <= '1 << 7;
+        errorSelected <= False;
     endrule
-    rule mergeDmaError1(selectedError[7] == 1);
+    rule mergeDmaError1(errorSelected && selectedError[7] == 1);
         errorQ.enq(dma.errors[1].first); dma.errors[1].deq; errorPriorityMask <= '1 << 8;
+        errorSelected <= False;
     endrule
-    rule mergeDmaError2(selectedError[8] == 1);
+    rule mergeDmaError2(errorSelected && selectedError[8] == 1);
         errorQ.enq(dma.errors[2].first); dma.errors[2].deq; errorPriorityMask <= '1 << 9;
+        errorSelected <= False;
     endrule
-    rule mergeDmaError3(selectedError[9] == 1);
+    rule mergeDmaError3(errorSelected && selectedError[9] == 1);
         errorQ.enq(dma.errors[3].first); dma.errors[3].deq; errorPriorityMask <= '1 << 10;
+        errorSelected <= False;
     endrule
-    rule mergeOrderedError(selectedError[10] == 1);
+    rule mergeOrderedError(errorSelected && selectedError[10] == 1);
         errorQ.enq(ordered.errorOut.first); ordered.errorOut.deq; errorPriorityMask <= '1;
+        errorSelected <= False;
     endrule
 
     Vector#(4, PipeIn#(RxWireBeat)) wireInputs;

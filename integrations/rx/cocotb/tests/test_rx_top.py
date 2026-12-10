@@ -328,6 +328,22 @@ async def test_malformed_ftile_beat_reports_error_and_resynchronizes(dut):
     error = await pipe_get(tb.errors, tb.clock, RxError)
     assert int(error.code) == 0
 
+    async def malformed_burst(lane):
+        for value in range(12):
+            await pipe_put(tb.inputs[lane], tb.clock,
+                           RxWireBeat(data=value, be=0x5, sof=1, eof=1))
+
+    producers = [cocotb.start_soon(malformed_burst(lane)) for lane in range(4)]
+    for producer in producers:
+        await producer
+    # Exceed the 32-entry public FIFO, then release consumer backpressure.
+    for _ in range(24):
+        await RisingEdge(tb.clock)
+    for _ in range(48):
+        error = await pipe_get(tb.errors, tb.clock, RxError)
+        assert int(error.code) == 0
+    await assert_pipe_empty(tb.errors, tb.clock)
+
     frame = build_frame(
         opcode=OP_WRITE_FIRST,
         qpn=7,

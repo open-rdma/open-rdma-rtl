@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import RisingEdge
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 from openrdma_flow_tb.retx.bfm import call, call_config as call_cfg, recv, reset, send
 from openrdma_flow_tb.retx.layouts import pack_named, unpack_named
 
@@ -76,6 +76,7 @@ def unpack(kind: str, packed: int) -> dict:
 async def test_lifecycle_and_snapshot(dut):
     cocotb.start_soon(Clock(dut.CLK, 2, unit="ns").start())
     await reset(dut)
+    dut.debugAckQp_idx.value = 0
     cfg = pack("qp", qpn=0x11, qpEpoch=1, initialPsn=100, enable=1)
     await call_cfg(dut, "configureQpAt", 0, cfg)
     await send(dut, "wqeRegisterIn", pack(
@@ -175,3 +176,309 @@ async def test_sack_marks_entry(dut):
     assert hdr["bitmap"] & 0b10, hdr
     hole = unpack("hole", await recv(dut, "snapshotEntryOut"))
     assert hole["psn"] == 300, hole
+
+
+@cocotb.test()
+async def test_full_tables_multi_qp_and_psn_wrap(dut):
+    """Exercise every record/journal index, including wrap and stale admission."""
+    cocotb.start_soon(Clock(dut.CLK, 2, unit="ns").start())
+    await reset(dut)
+    qpns = [0x10, 0x21, 0x32, 0x43]
+    bases = [0xFFFFF8, 100, 500, 1000]
+    for qi, qpn in enumerate(qpns):
+        await call_cfg(dut, "configureQpAt", qi, pack(
+            "qp", qpn=qpn, qpEpoch=qi + 1, initialPsn=bases[qi], enable=1))
+    entries = []
+    for index in range(64):
+        qi = index % 4
+        packet = index // 4
+        psn = (bases[qi] + packet) & 0xFFFFFF
+        addr = 0x1234567800000000 + index * 4096
+        await send(dut, "wqeRegisterIn", pack(
+            "wqe", qpn=qpns[qi], destQpn=0x100 + qi, qpEpoch=qi + 1,
+            requestId=0x1000 + index, psnBase=psn, psnCount=1, packetCount=1,
+            pmtu=2, messageLength=128, remoteAddr=addr, remoteKey=0xCAFE0000 + index,
+            opcode=0x0A, slotId=index, wireProfile=1, evProfile=2,
+            mrcMsn=0x2000 + index, msnValid=1))
+        raw = await recv(dut, "wqeRegisterRespOut")
+        assert raw >> 32 == 1
+        handle = raw & 0xFFFFFFFF
+        assert handle & 63 == index
+        await send(dut, "packetReserveIn", pack(
+            "reserve", qpn=qpns[qi], qpEpoch=qi + 1, psn=psn,
+            requestId=0x1000 + index, packetIndex=0, packetCount=1,
+            messageOffset=0, payloadLength=128, messageLength=128,
+            opcode=0x0A, first=1, last=1, recordHandle=handle))
+        grant = unpack("grant", await recv(dut, "packetGrantOut"))
+        assert grant["ok"] == 1
+        assert grant["replayHandle"] & 63 == index
+        await send(dut, "sentEventIn", pack(
+            "sent", qpn=qpns[qi], qpEpoch=qi + 1, psn=psn, packetIndex=0,
+            recordHandle=handle, replayHandle=grant["replayHandle"]))
+        entries.append(dict(qi=qi, psn=psn, handle=handle, addr=addr))
+    for qi, qpn in enumerate(qpns):
+        await send(dut, "snapshotReqIn", pack("snapreq", qpn=qpn, qpEpoch=qi + 1))
+        hdr = unpack("snaphdr", await recv(dut, "snapshotHdrOut"))
+        assert hdr["qpn"] == qpn and hdr["holeCount"] == 16, hdr
+        assert hdr["outstandingCount"] == 16 and hdr["bitmap"] == 0, hdr
+        for index in range(qi, 64, 4):
+            hole = unpack("hole", await recv(dut, "snapshotEntryOut"))
+            expected = entries[index]
+            assert hole["psn"] == expected["psn"], (index, hole)
+            assert hole["record_handle"] == expected["handle"]
+            assert hole["remote_addr"] == expected["addr"]
+            assert hole["remote_key"] == 0xCAFE0000 + index
+            assert hole["request_id"] == 0x1000 + index
+    # A high-index admission exercises all fields of the selected journal.
+    for index in (0, 31, 32, 63):
+        e = entries[index]
+        qi = e["qi"]
+        await send(dut, "admissionReqIn", pack(
+            "admission", qpn=qpns[qi], qpEpoch=qi + 1, psn=e["psn"],
+            recordHandle=e["handle"], expectedRequestId=0x1000 + index,
+            expectedPacketIndex=0))
+        grant = unpack("admgrant", await recv(dut, "admissionGrantOut"))
+        assert grant["ok"] == 1, (index, grant)
+        assert grant["remoteAddr"] == e["addr"]
+        assert grant["destQpn"] == 0x100 + qi
+        assert grant["mrcMsn"] == 0x2000 + index
+    released = set()
+    for qi, qpn in enumerate(qpns):
+        await send(dut, "feedbackIn", pack(
+            "feedback", qpn=qpn, qpEpoch=qi + 1, kind=2,
+            ackPsn=(bases[qi] - 1) & 0xFFFFFF, sackBase=bases[qi],
+            sackBitmap=0xAAAA, sackValidBits=16))
+    for _ in range(32):
+        release = unpack("terminate", await recv(dut, "releaseOut"))
+        key = (release["qpn"], release["psn"], release["recordHandle"])
+        assert key not in released
+        released.add(key)
+    # SACK and hole reduction cover all eight physical groups and PSN wrap.
+    for qi in (0, 3):
+        await send(dut, "snapshotReqIn", pack("snapreq", qpn=qpns[qi], qpEpoch=qi + 1))
+        hdr = unpack("snaphdr", await recv(dut, "snapshotHdrOut"))
+        assert hdr["holeCount"] == 8 and hdr["bitmap"] == 0xAAAA, hdr
+        assert hdr["sackValidBits"] == 16 and hdr["entryCount"] == 8, hdr
+        for packet in range(0, 16, 2):
+            hole = unpack("hole", await recv(dut, "snapshotEntryOut"))
+            expected = entries[packet * 4 + qi]
+            assert hole["psn"] == expected["psn"], hole
+            assert hole["record_handle"] == expected["handle"]
+            assert hole["remote_addr"] == expected["addr"]
+    for qi, qpn in enumerate(qpns):
+        await send(dut, "feedbackIn", pack(
+            "feedback", qpn=qpn, qpEpoch=qi + 1,
+            ackPsn=(bases[qi] + 15) & 0xFFFFFF, sackBase=0, sackValidBits=0))
+    for _ in range(32):
+        release = unpack("terminate", await recv(dut, "releaseOut"))
+        key = (release["qpn"], release["psn"], release["recordHandle"])
+        assert key not in released
+        released.add(key)
+    assert released == {(qpns[e["qi"]], e["psn"], e["handle"]) for e in entries}
+    e = entries[63]
+    await send(dut, "admissionReqIn", pack(
+        "admission", qpn=qpns[3], qpEpoch=4, psn=e["psn"],
+        recordHandle=e["handle"], expectedRequestId=0x103F))
+    grant = unpack("admgrant", await recv(dut, "admissionGrantOut"))
+    assert grant["ok"] == 0 and grant["status"] == 3, grant
+    # ACK does not reclaim slots in this MVP; the allocation counter must not wrap.
+    await send(dut, "wqeRegisterIn", pack(
+        "wqe", qpn=qpns[0], qpEpoch=1, psnBase=32, psnCount=1, packetCount=1))
+    for _ in range(64):
+        await RisingEdge(dut.CLK)
+        assert int(dut.wqeRegisterRespOut_notEmpty.value) == 0
+
+
+@cocotb.test()
+async def test_snapshot_remains_coherent_during_ack(dut):
+    """An ACK during the scan must not remove entries promised by the header."""
+    cocotb.start_soon(Clock(dut.CLK, 2, unit="ns").start())
+    await reset(dut)
+    await call_cfg(dut, "configureQpAt", 3, pack(
+        "qp", qpn=0x55, qpEpoch=7, initialPsn=100, enable=1))
+    await send(dut, "wqeRegisterIn", pack(
+        "wqe", qpn=0x55, destQpn=0x66, qpEpoch=7, requestId=123,
+        psnBase=100, psnCount=4, packetCount=4, pmtu=1,
+        messageLength=512, remoteAddr=0x12345678, remoteKey=0xAABB,
+        opcode=0x0A))
+    handle = (await recv(dut, "wqeRegisterRespOut")) & 0xFFFFFFFF
+    for packet in range(4):
+        await send(dut, "packetReserveIn", pack(
+            "reserve", qpn=0x55, qpEpoch=7, psn=100 + packet,
+            requestId=123, packetIndex=packet, packetCount=4,
+            messageOffset=128 * packet, payloadLength=128, messageLength=512,
+            opcode=0x0A, first=int(packet == 0), last=int(packet == 3),
+            recordHandle=handle))
+        grant = unpack("grant", await recv(dut, "packetGrantOut"))
+        assert grant["ok"] == 1
+        await send(dut, "sentEventIn", pack(
+            "sent", qpn=0x55, qpEpoch=7, psn=100 + packet,
+            recordHandle=handle, replayHandle=grant["replayHandle"]))
+    await send(dut, "snapshotReqIn", pack("snapreq", qpn=0x55, qpEpoch=7))
+    header = unpack("snaphdr", await recv(dut, "snapshotHdrOut"))
+    assert header["holeCount"] == 4 and header["entryCount"] == 4, header
+    await send(dut, "feedbackIn", pack(
+        "feedback", qpn=0x55, qpEpoch=7, ackPsn=103, sackBase=104, sackValidBits=0))
+    # Reading releases first proves ACK committed while the snapshot is active.
+    releases = [unpack("terminate", await recv(dut, "releaseOut")) for _ in range(4)]
+    assert {release["psn"] for release in releases} == {100, 101, 102, 103}
+    holes = [unpack("hole", await recv(dut, "snapshotEntryOut")) for _ in range(4)]
+    assert [hole["psn"] for hole in holes] == [100, 101, 102, 103], holes
+    assert all(hole["record_handle"] == handle for hole in holes)
+    await send(dut, "snapshotReqIn", pack("snapreq", qpn=0x55, qpEpoch=7))
+    final = unpack("snaphdr", await recv(dut, "snapshotHdrOut"))
+    assert final["ackPsn"] == 103 and final["holeCount"] == 0, final
+
+
+@cocotb.test()
+async def test_reset_invalidates_unreset_metadata(dut):
+    """Reset must hide retained table bits, including identical QP/epoch/PSN tags."""
+    cocotb.start_soon(Clock(dut.CLK, 2, unit="ns").start())
+    await reset(dut)
+    cfg = pack("qp", qpn=0x77, qpEpoch=9, initialPsn=120, enable=1)
+    for pass_index, addr in enumerate((0x1111222233334444, 0xAAAABBBBCCCCDDDD)):
+        await call_cfg(dut, "configureQpAt", 1, cfg)
+        if pass_index:
+            await send(dut, "snapshotReqIn", pack("snapreq", qpn=0x77, qpEpoch=9))
+            empty = unpack("snaphdr", await recv(dut, "snapshotHdrOut"))
+            assert empty["holeCount"] == 0 and empty["entryCount"] == 0, empty
+            assert empty["bitmap"] == 0 and empty["outstandingCount"] == 0, empty
+        await send(dut, "wqeRegisterIn", pack(
+            "wqe", qpn=0x77, destQpn=0x88, qpEpoch=9, requestId=321,
+            psnBase=120, psnCount=1, packetCount=1, pmtu=1,
+            messageLength=256, remoteAddr=addr, remoteKey=0xAB00 + pass_index,
+            opcode=0x0A))
+        handle = (await recv(dut, "wqeRegisterRespOut")) & 0xFFFFFFFF
+        assert handle == 0
+        await send(dut, "packetReserveIn", pack(
+            "reserve", qpn=0x77, qpEpoch=9, psn=120, requestId=321,
+            packetCount=1, payloadLength=256, messageLength=256,
+            opcode=0x0A, first=1, last=1, recordHandle=handle))
+        grant = unpack("grant", await recv(dut, "packetGrantOut"))
+        assert grant["ok"] == 1 and grant["replayHandle"] == 64, grant
+        await send(dut, "sentEventIn", pack(
+            "sent", qpn=0x77, qpEpoch=9, psn=120,
+            recordHandle=handle, replayHandle=grant["replayHandle"]))
+        await send(dut, "snapshotReqIn", pack("snapreq", qpn=0x77, qpEpoch=9))
+        header = unpack("snaphdr", await recv(dut, "snapshotHdrOut"))
+        assert header["holeCount"] == 1 and header["entryCount"] == 1, header
+        hole = unpack("hole", await recv(dut, "snapshotEntryOut"))
+        assert hole["remote_addr"] == addr and hole["remote_key"] == 0xAB00 + pass_index, hole
+        if not pass_index:
+            # Interrupt an active scan; its payload registers deliberately retain bits.
+            await reset(dut)
+
+
+@cocotb.test()
+async def test_wqe_response_backpressure_recovers(dut):
+    """Fill both WQE FIFOs, then drain without losing or reordering handles."""
+    cocotb.start_soon(Clock(dut.CLK, 2, unit="ns").start())
+    await reset(dut)
+    await call_cfg(dut, "configureQpAt", 2, pack(
+        "qp", qpn=0x66, qpEpoch=3, initialPsn=100, enable=1))
+
+    async def produce():
+        for index in range(9):
+            dut.wqeRegisterIn_enq_value.value = pack(
+                "wqe", qpn=0x66, destQpn=0x88, qpEpoch=3, requestId=100 + index,
+                psnBase=100 + index, psnCount=1, packetCount=1, pmtu=1,
+                messageLength=128, remoteAddr=0x100000 + 4096 * index,
+                remoteKey=0xAA00 + index, opcode=0x0A)
+            for _ in range(300):
+                await FallingEdge(dut.CLK)
+                if (int(dut.wqeRegisterIn_notFull.value)
+                        and int(dut.RDY_wqeRegisterIn_enq.value)):
+                    dut.EN_wqeRegisterIn_enq.value = 1
+                    await RisingEdge(dut.CLK)
+                    await FallingEdge(dut.CLK)
+                    dut.EN_wqeRegisterIn_enq.value = 0
+                    break
+            else:
+                raise AssertionError("WQE producer did not recover from backpressure")
+
+    sender = cocotb.start_soon(produce())
+    await ClockCycles(dut.CLK, 80)
+    assert int(dut.wqeRegisterRespOut_notEmpty.value) == 1
+    assert int(dut.wqeRegisterIn_notFull.value) == 0
+    assert not sender.done()
+    handles = []
+    for _ in range(9):
+        raw = await recv(dut, "wqeRegisterRespOut")
+        assert raw >> 32 == 1
+        handles.append(raw & 0xFFFFFFFF)
+    await sender
+    assert handles == list(range(9)), handles
+    await send(dut, "packetReserveIn", pack(
+        "reserve", qpn=0x66, qpEpoch=3, psn=108, requestId=108,
+        packetCount=1, payloadLength=128, messageLength=128,
+        opcode=0x0A, first=1, last=1, recordHandle=handles[-1]))
+    grant = unpack("grant", await recv(dut, "packetGrantOut"))
+    assert grant["ok"] == 1, grant
+    await send(dut, "sentEventIn", pack(
+        "sent", qpn=0x66, qpEpoch=3, psn=108,
+        recordHandle=handles[-1], replayHandle=grant["replayHandle"]))
+    await send(dut, "snapshotReqIn", pack("snapreq", qpn=0x66, qpEpoch=3))
+    header = unpack("snaphdr", await recv(dut, "snapshotHdrOut"))
+    assert header["holeCount"] == 1, header
+    hole = unpack("hole", await recv(dut, "snapshotEntryOut"))
+    assert hole["psn"] == 108 and hole["record_handle"] == 8, hole
+    assert hole["remote_addr"] == 0x108000 and hole["remote_key"] == 0xAA08, hole
+
+
+@cocotb.test()
+async def test_missing_admission_masks_invalid_index(dut):
+    """No matching journal may expose retained or undefined metadata."""
+    cocotb.start_soon(Clock(dut.CLK, 2, unit="ns").start())
+    await reset(dut)
+    await call_cfg(dut, "configureQpAt", 0, pack(
+        "qp", qpn=0xAB, qpEpoch=5, initialPsn=123, enable=1))
+    for qpn, epoch, status, reason in ((0xAB, 5, 3, 1), (0xAB, 6, 6, 9), (0xAC, 5, 6, 9)):
+        await send(dut, "admissionReqIn", pack(
+            "admission", qpn=qpn, qpEpoch=epoch, psn=123,
+            recordHandle=0x12345678, expectedRequestId=7, expectedPacketIndex=3))
+        grant = unpack("admgrant", await recv(dut, "admissionGrantOut"))
+        assert grant["ok"] == 0 and grant["status"] == status and grant["reason"] == reason, grant
+        assert all(value == 0 for key, value in grant.items() if key not in {"status", "reason"}), grant
+
+
+@cocotb.test()
+async def test_snapshot_header_backpressure_holds_state(dut):
+    """A full header FIFO and dequeue arbitration must not drop reports."""
+    cocotb.start_soon(Clock(dut.CLK, 2, unit="ns").start())
+    await reset(dut)
+    await call_cfg(dut, "configureQpAt", 0, pack(
+        "qp", qpn=0x99, qpEpoch=2, initialPsn=200, enable=1))
+    qpns = [0x99 if i == 4 else 0xA000 + i for i in range(9)]
+
+    async def produce():
+        for index, qpn in enumerate(qpns):
+            dut.snapshotReqIn_enq_value.value = pack(
+                "snapreq", qpn=qpn, qpEpoch=2, requestId=index + 1)
+            for _ in range(300):
+                await FallingEdge(dut.CLK)
+                if int(dut.snapshotReqIn_notFull.value) and int(dut.RDY_snapshotReqIn_enq.value):
+                    dut.EN_snapshotReqIn_enq.value = 1
+                    await RisingEdge(dut.CLK)
+                    await FallingEdge(dut.CLK)
+                    dut.EN_snapshotReqIn_enq.value = 0
+                    break
+            else:
+                raise AssertionError("Snapshot producer did not recover from backpressure")
+
+    sender = cocotb.start_soon(produce())
+    await ClockCycles(dut.CLK, 80)
+    assert int(dut.snapshotHdrOut_notEmpty.value) == 1
+    for index in range(9):
+        raw = await recv(dut, "snapshotHdrOut")
+        if index == 4:
+            header = unpack("snaphdr", raw)
+            assert header["qpn"] == 0x99 and header["qpEpoch"] == 2, header
+            assert header["ackPsn"] == 199 and header["holeCount"] == 0, header
+        else:
+            assert raw == 0, (index, raw)
+        # Four-cycle dequeue spacing overlaps both FIFO-facing FSM phases.
+        await ClockCycles(dut.CLK, 2)
+    await sender
+    await ClockCycles(dut.CLK, 60)
+    assert int(dut.snapshotHdrOut_notEmpty.value) == 0
+    assert int(dut.snapshotEntryOut_notEmpty.value) == 0

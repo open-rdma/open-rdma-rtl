@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import cocotb
 from cocotb.triggers import RisingEdge, with_timeout
 
@@ -427,7 +429,7 @@ async def test_payload_queue_full_stall_preserves_pending_response_and_exactly_o
     await tb.initialize(epoch=epoch)
     lane = 2
     start = 95
-    payload = bytes((index * 19 + 11) & 0xFF for index in range(32 * 9 + 7))
+    payload = bytes((index * 19 + 11) & 0xFF for index in range(32 * 80 + 7))
     frame = bytes((index * 3) & 0xFF for index in range(start)) + payload + bytes(64)
     packet = admitted_packet(lane, 0, 90, start, len(payload), message_complete=1)
     await pipe_put(tb.admitted[lane], tb.clock, packet)
@@ -454,12 +456,17 @@ async def test_payload_queue_full_stall_preserves_pending_response_and_exactly_o
     assert await tb.payloads[lane].not_empty()
     stalled_head = await tb.payloads[lane].first()
     _check_payload_beat(RxDmaPayloadBeat.unpack(stalled_head), packet, epoch, payload, 0)
-    # payloadQ 深度为 4；第五个 response 必须保持，不能发出第六个 read。
+    # The public payload FIFO stays depth4, but independent bounded metadata
+    # and alignment queues now allow read-ahead. Fill them, then require stop.
     for _ in range(160):
+        await RisingEdge(tb.clock)
+    paused_offsets = served_offsets.copy()
+    assert 5 < len(paused_offsets) <= 32, paused_offsets
+    for _ in range(32):
         await RisingEdge(tb.clock)
         assert await tb.payloads[lane].not_empty()
         assert await tb.payloads[lane].first() == stalled_head
-        assert served_offsets == [0, 32, 64, 96, 128]
+        assert served_offsets == paused_offsets
         assert int(await tb.head()) == 0
         assert int(await tb.fault()) == 0
         assert not await tb.retire.not_empty()
@@ -553,7 +560,8 @@ async def test_duplicate_and_unexpected_read_responses_fail_stop(dut):
     tb = DmaTB(dut)
     await reset_dut(dut)
     lane = 3
-    cases = ("idle", "descriptor_not_accepted", "duplicate_alignment_pending")
+    cases = ("idle", "descriptor_not_accepted", "duplicate_alignment_pending",
+             "duplicate_validation_pending")
     for case_index, case in enumerate(cases):
         epoch = 0x6300 + case_index
         await _reset_case(tb, epoch)
@@ -576,12 +584,72 @@ async def test_duplicate_and_unexpected_read_responses_fail_stop(dut):
                 response = _payload_response(read, frame)
             else:
                 await pipe_get(tb.requests[lane], tb.clock, RxDmaWriteRequest)
-                for offset in range(0, len(payload), 32):
-                    response = await _respond_to_read(tb, lane, packet, frame, offset)
-                for _ in range(12):
-                    await RisingEdge(tb.clock)
-                assert await tb.payloads[lane].not_empty()
-                assert not await tb.read_requests[lane].not_empty()
+                if case == "duplicate_validation_pending":
+                    read = await pipe_get(tb.read_requests[lane], tb.clock, RxPayloadReadRequest)
+                    response = _payload_response(read, frame)
+                    await pipe_put(tb.read_responses[lane], tb.clock, response)
+                else:
+                    for offset in range(0, len(payload), 32):
+                        response = await _respond_to_read(tb, lane, packet, frame, offset)
+                    for _ in range(12):
+                        await RisingEdge(tb.clock)
+                    assert await tb.payloads[lane].not_empty()
+                    assert not await tb.read_requests[lane].not_empty()
         await pipe_put(tb.read_responses[lane], tb.clock, response)
         await _check_fail_stop(tb, lane, packet, RX_DMA_BAD_PAYLOAD)
         await assert_pipe_empty(tb.read_requests[lane], tb.clock)
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_streaming_read_pipeline_initiation_interval(dut):
+    """Independent endpoints expose true request overlap, not BFM stop-and-wait."""
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    await tb.initialize(epoch=0x7711)
+    lane, count, start = 0, 64, 87
+    payload = bytes((i * 17 + 9) & 255 for i in range(32 * count))
+    frame = bytes(start) + payload + bytes(64)
+    packet = admitted_packet(lane, 0, 111, start, len(payload))
+    await pipe_put(tb.admitted[lane], tb.clock, packet)
+    await pipe_get(tb.requests[lane], tb.clock, RxDmaWriteRequest)
+    reads, request_times, payload_times = [], [], []
+
+    async def receive_requests():
+        for i in range(count):
+            read = await pipe_get(tb.read_requests[lane], tb.clock, RxPayloadReadRequest)
+            assert int(read.tag.pack()) == int(packet.payloadTag.pack())
+            assert int(read.wordIndex) == (start + 32 * i) // 32
+            reads.append(read)
+            request_times.append(float(cocotb.utils.get_sim_time(unit="ns")))
+
+    async def serve_responses():
+        for i in range(count):
+            while len(reads) <= i:
+                await RisingEdge(tb.clock)
+            if i == 0:
+                # Emulate memory latency without serializing all later requests.
+                for _ in range(12):
+                    await RisingEdge(tb.clock)
+                overlap = len(reads)
+                dut._log.info("M7_READS_BEFORE_FIRST_RESPONSE=%d", overlap)
+                if not os.getenv("RX_BUBBLE_REFERENCE"):
+                    assert overlap >= 4, "request stream still waits on each response"
+            await pipe_put(tb.read_responses[lane], tb.clock, _payload_response(reads[i], frame))
+
+    producer = cocotb.start_soon(receive_requests())
+    memory = cocotb.start_soon(serve_responses())
+    for i in range(count):
+        beat = await pipe_get(tb.payloads[lane], tb.clock, RxDmaPayloadBeat)
+        _check_payload_beat(beat, packet, 0x7711, payload, i * 32)
+        payload_times.append(float(cocotb.utils.get_sim_time(unit="ns")))
+    await with_timeout(producer, 20, "us")
+    await with_timeout(memory, 20, "us")
+    # The common BFM is allowed its own handoff cost; compare under identical BFMs.
+    request_ii = (request_times[-1] - request_times[0]) / (2 * (count - 1))
+    output_ii = (payload_times[-1] - payload_times[0]) / (2 * (count - 1))
+    dut._log.info("M7_STREAM_METRICS beats=%d request_ii_cycles=%.4f payload_ii_cycles=%.4f",
+                  count, request_ii, output_ii)
+    if not os.getenv("RX_BUBBLE_REFERENCE"):
+        assert request_ii <= 2.5, request_ii
+        assert output_ii <= 2.5, output_ii
+    await _complete_packet(tb, lane, packet, 0x7711)

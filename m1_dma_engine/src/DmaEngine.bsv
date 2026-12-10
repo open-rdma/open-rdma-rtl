@@ -60,8 +60,19 @@ typedef struct {
 // 为每个 slot 再综合一次 128-bit popcount。
 typedef struct {
     DmaCompletionBeat completion;
+    Vector#(16, Bit#(4)) byteCounts;
+} CompletionPartialCounts deriving(Bits, Eq, FShow);
+
+typedef struct {
+    DmaCompletionBeat completion;
     Bit#(8)           validBytes;
 } BufferedCompletion deriving(Bits, Eq, FShow);
+
+typedef struct {
+    DmaCompletionBeat completion;
+    Bit#(8) validBytes;
+    Bit#(8) targetMask;
+} CountedCompletion deriving(Bits, Eq, FShow);
 
 // Registration 和 retire 只携带 message ID：完整 chunk metadata 由 Scheduler/
 // Reorder context 保存，message CAM 只负责阻止 active ID 过早复用。
@@ -82,6 +93,7 @@ typedef struct {
     DmaMessageLength messageOffset;
     Bit#(1024)      data;
     Bit#(128)       keep;
+    Bit#(8)         validBytes;
     Bit#(1)         burstFirst;
     Bit#(1)         burstLast;
     Bit#(1)         isFirst;
@@ -337,6 +349,8 @@ module mkDmaCompletionReorder(DmaCompletionReorderIfc);
     FIFOF#(ScheduledBurst) scheduledQ <- mkSizedFIFOF(2);
     FIFOF#(DmaReadRequest) dmaReqQ <- mkSizedFIFOF(2);
     FIFOF#(DmaCompletionBeat) completionQ <- mkPipelineFIFOF;
+    FIFOF#(CompletionPartialCounts) partialCountQ <- mkPipelineFIFOF;
+    FIFOF#(CountedCompletion) countedCompletionQ <- mkPipelineFIFOF;
     FIFOF#(DmaOrderedBeat) orderedQ <- mkPipelineFIFOF;
     FIFOF#(DmaSlotRetire) retireQ <- mkBypassFIFOF;
     FIFOF#(DmaTag) issueOrderQ <- mkSizedFIFOF(8);
@@ -384,9 +398,51 @@ module mkDmaCompletionReorder(DmaCompletionReorderIfc);
         endrule
     end
 
-    // 非法 tag 即使目标 FIFO 不可写也会立即报错。
-    rule validateCompletionTarget (completionQ.notEmpty);
+    // Separate the 128-bit popcount from per-slot accumulation/completion tests.
+    // Both queues are pipelined, preserving one completion per cycle under load.
+    rule countCompletionBytes;
         let completion = completionQ.first;
+        Vector#(16, Bit#(4)) counts = newVector;
+        for (Integer i = 0; i < 16; i = i + 1) begin
+            Bit#(8) keepByte = truncate(completion.keep >> (8 * i));
+            counts[i] = pack(countOnes(keepByte));
+        end
+        partialCountQ.enq(CompletionPartialCounts {
+            completion: completion, byteCounts: counts
+        });
+        completionQ.deq;
+    endrule
+
+    rule sumCompletionBytes;
+        let partial = partialCountQ.first;
+        Vector#(8, Bit#(5)) pairs = newVector;
+        Vector#(4, Bit#(6)) quads = newVector;
+        Vector#(2, Bit#(7)) halves = newVector;
+        for (Integer i = 0; i < 8; i = i + 1)
+            pairs[i] = zeroExtend(partial.byteCounts[2*i]) +
+                zeroExtend(partial.byteCounts[2*i+1]);
+        for (Integer i = 0; i < 4; i = i + 1)
+            quads[i] = zeroExtend(pairs[2*i]) + zeroExtend(pairs[2*i+1]);
+        for (Integer i = 0; i < 2; i = i + 1)
+            halves[i] = zeroExtend(quads[2*i]) + zeroExtend(quads[2*i+1]);
+        Bit#(8) validBytes = zeroExtend(halves[0]) + zeroExtend(halves[1]);
+        // A legal completion owns its context until its last beat is received
+        // and drained. Register the full tag decode before the wide RAM enable.
+        // validateCompletionTarget still checks the current context at consume.
+        Bit#(8) targetMask = 0;
+        for (Integer i = 0; i < 8; i = i + 1)
+            targetMask[i] = pack(ctxValid[i] && ctxTag[i] == partial.completion.tag &&
+                partial.completion.tag[2:0] == fromInteger(i));
+        countedCompletionQ.enq(CountedCompletion {
+            completion: partial.completion, validBytes: validBytes,
+            targetMask: targetMask
+        });
+        partialCountQ.deq;
+    endrule
+
+    // 非法 tag 即使目标 FIFO 不可写也会立即报错。
+    rule validateCompletionTarget (countedCompletionQ.notEmpty);
+        let completion = countedCompletionQ.first.completion;
         DmaSlot slot = completion.tag[2:0];
         dynamicAssert(ctxValid[slot], "DMA_ASSERT_UNKNOWN_TAG");
         dynamicAssert(ctxTag[slot] == completion.tag, "DMA_ASSERT_TAG_GENERATION");
@@ -396,11 +452,10 @@ module mkDmaCompletionReorder(DmaCompletionReorderIfc);
     // 每个 slot 的 receive rule 只在完整 tag 和低3-bit slot同时匹配时触发。
     // expectedKeep 精确描述当前128B window中属于该chunk的有效byte。
     for (Integer i = 0; i < 8; i = i + 1) begin
-        rule receiveCompletion (completionQ.notEmpty && ctxValid[i] &&
+        rule receiveCompletion (countedCompletionQ.notEmpty && ctxValid[i] &&
                                 !recvComplete[i] &&
-                                ctxTag[i] == completionQ.first.tag &&
-                                completionQ.first.tag[2:0] == fromInteger(i));
-            let completion = completionQ.first;
+                                countedCompletionQ.first.targetMask[i] == 1);
+            let completion = countedCompletionQ.first.completion;
             let burst = ctxBurst[i];
             DmaBurstLength received = recvBytes[i];
             DmaBurstLength remaining = burst.length - received;
@@ -413,7 +468,7 @@ module mkDmaCompletionReorder(DmaCompletionReorderIfc);
                 : zeroExtend(toWindowEnd);
             Bit#(8) expectedRun = truncate(runWide);
             Bit#(128) expectedKeep = dmaKeepMask(expectedOffset, expectedRun);
-            Bit#(8) validBytes = dmaKeepCount(completion.keep);
+            Bit#(8) validBytes = countedCompletionQ.first.validBytes;
             DmaBurstLength receivedNext = received + zeroExtend(validBytes);
             Bool expectedLast = (receivedNext == burst.length);
 
@@ -430,7 +485,7 @@ module mkDmaCompletionReorder(DmaCompletionReorderIfc);
                 "DMA_ASSERT_BURST_LAST");
             dynamicAssert(recvBeatCount[i] < 4'd9, "DMA_ASSERT_TOO_MANY_BEATS");
 
-            completionQ.deq;
+            countedCompletionQ.deq;
             beatQ[i].enq(BufferedCompletion {
                 completion: completion,
                 validBytes: validBytes
@@ -447,8 +502,10 @@ module mkDmaCompletionReorder(DmaCompletionReorderIfc);
     for (Integer i = 0; i < 8; i = i + 1) begin
         rule drainMiddleBeat (issueOrderQ.notEmpty && ctxValid[i] && recvComplete[i] &&
                               issueOrderQ.first[2:0] == fromInteger(i) &&
-                              issueOrderQ.first == ctxTag[i] && beatQ[i].notEmpty &&
+                              beatQ[i].notEmpty &&
                               beatQ[i].first.completion.burstLast == 0 && orderedQ.notFull);
+            // issueOrder retains this epoch until this slot's last drain.
+            dynamicAssert(issueOrderQ.first == ctxTag[i], "DMA_ASSERT_ISSUE_TAG");
             let buffered = beatQ[i].first;
             let completion = buffered.completion;
             let burst = ctxBurst[i];
@@ -460,6 +517,7 @@ module mkDmaCompletionReorder(DmaCompletionReorderIfc);
                 messageOffset: burst.messageOffset + zeroExtend(drainBytes[i]),
                 data: dmaMaskData(completion.data, completion.keep),
                 keep: completion.keep,
+                validBytes: validBytes,
                 burstFirst: pack(drainBeatCount[i] == 0),
                 burstLast: 0,
                 isFirst: burst.isFirst,
@@ -472,9 +530,11 @@ module mkDmaCompletionReorder(DmaCompletionReorderIfc);
 
         rule drainLastBeat (issueOrderQ.notEmpty && ctxValid[i] && recvComplete[i] &&
                             issueOrderQ.first[2:0] == fromInteger(i) &&
-                            issueOrderQ.first == ctxTag[i] && beatQ[i].notEmpty &&
+                            beatQ[i].notEmpty &&
                             beatQ[i].first.completion.burstLast == 1 && orderedQ.notFull &&
                             retireQ.notFull);
+            // issueOrder retains this epoch until this slot's last drain.
+            dynamicAssert(issueOrderQ.first == ctxTag[i], "DMA_ASSERT_ISSUE_TAG");
             let buffered = beatQ[i].first;
             let completion = buffered.completion;
             let burst = ctxBurst[i];
@@ -492,6 +552,7 @@ module mkDmaCompletionReorder(DmaCompletionReorderIfc);
                 messageOffset: burst.messageOffset + zeroExtend(drainBytes[i]),
                 data: dmaMaskData(completion.data, completion.keep),
                 keep: completion.keep,
+                validBytes: validBytes,
                 burstFirst: pack(drainBeatCount[i] == 0),
                 burstLast: 1,
                 isFirst: burst.isFirst,
@@ -606,7 +667,7 @@ module mkDmaMessageTransferTracker(DmaMessageTrackerIfc);
                            !payloadTailValid && !stageComplete);
         let ordered = orderedQ.first;
         let registration = registrationQ.first;
-        Bit#(8) validBytes = dmaKeepCount(ordered.keep);
+        Bit#(8) validBytes = ordered.validBytes;
         Bit#(33) stagedNextWide = zeroExtend(stagedBytes) +
             zeroExtend(validBytes);
         DmaMessageLength stagedNext = truncate(stagedNextWide);

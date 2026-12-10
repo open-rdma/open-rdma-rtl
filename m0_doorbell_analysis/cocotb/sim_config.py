@@ -35,6 +35,31 @@ TARGETS = {
             "invalid_while_output_blocked": "M0_DOORBELL_INVALID_ADDRESS",
         },
     },
+    "qp_state": {
+        "hdl_toplevel": "mkTestQpState",
+        "short_modules": ("tests.tx.test_qp_state",),
+        "verilog_dir": "build/qp_state/verilog",
+        "cocotb_dir": "build/qp_state/cocotb",
+    },
+    "packet_count": {
+        "hdl_toplevel": "mkTestQpPacketCount",
+        "short_modules": ("tests.tx.test_packet_count",),
+        "verilog_dir": "build/packet_count/verilog",
+        "cocotb_dir": "build/packet_count/cocotb",
+    },
+    "benchmark": {
+        "hdl_toplevel": "mkDoorbellBenchmark",
+        "short_modules": ("tests.doorbell.test_tx",),
+        "verilog_dir": "build/benchmark/verilog",
+        "cocotb_dir": "build/benchmark/cocotb",
+    },
+    "benchmark_rtl": {
+        "hdl_toplevel": "m0_core_benchmark",
+        "primitives": (),
+        "short_modules": ("tests.doorbell.test_tx",),
+        "verilog_dir": "build/benchmark-rtl/rtl",
+        "cocotb_dir": "build/benchmark-rtl-test",
+    },
     "doorbell": {
         "hdl_toplevel": "mkTestDoorbellTxMvp",
         "short_modules": ("tests.doorbell.test_tx",),

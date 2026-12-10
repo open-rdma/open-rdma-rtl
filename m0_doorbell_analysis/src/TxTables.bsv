@@ -6,6 +6,7 @@ import Vector :: *;
 
 import CommonTypes :: *;
 import TxMvpTypes :: *;
+import TxPacketCountPipeline :: *;
 
 interface SlotTableIfc;
     interface ServerP#(SlotQueryReq, SlotQueryResp) query;
@@ -108,27 +109,43 @@ module mkQpState(QpStateIfc);
     FIFOF#(QpCfgReq) cfgReqQ <- mkSizedFIFOF(2);
     FIFOF#(TxCfgResp) cfgRespQ <- mkSizedFIFOF(2);
 
+    let packetCounts <- mkQpPacketCountPipeline;
+    // Configuration cannot overtake an issued reservation, including requests
+    // stalled by output backpressure. Separate counters permit issue/commit
+    // together; fewer than 256 requests can reside in this bounded pipeline.
+    Reg#(Bit#(8)) issued <- mkReg(0);
+    Reg#(Bit#(8)) committed <- mkReg(0);
+
     rule handleReserve (!cfgReqQ.notEmpty);
         let req = reserveReqQ.first;
         TxQpIndex index = truncate(req.qpn);
         QpEntry entry = entries[index];
-        TxPsnCount count = txPacketCount(req.len, entry.pmtu);
-        TxPsn firstPsn = nextPsn[index];
-
         dynamicAssert(req.qpn < 24'd4, "TX MVP QPN out of range");
         dynamicAssert(entry.valid == 1, "TX MVP queried invalid QP");
         dynamicAssert(txPmtuIsValid(entry.pmtu), "TX MVP invalid PMTU");
         reserveReqQ.deq;
-        reserveRespQ.enq(QpReserveResp {
-            qpn: req.qpn,
-            pmtu: entry.pmtu,
-            startPsn: firstPsn,
-            psnCount: count
+        packetCounts.request.enq(QpCountReq {
+            qpn: req.qpn, pmtu: entry.pmtu, len: req.len
         });
-        nextPsn[index] <= firstPsn + zeroExtend(count);
+        issued <= issued + 1;
     endrule
 
-    rule handleConfig;
+    rule commitReserve;
+        let result = packetCounts.response.first;
+        TxQpIndex index = truncate(result.qpn);
+        TxPsn firstPsn = nextPsn[index];
+        packetCounts.response.deq;
+        reserveRespQ.enq(QpReserveResp {
+            qpn: result.qpn,
+            pmtu: result.pmtu,
+            startPsn: firstPsn,
+            psnCount: result.count
+        });
+        nextPsn[index] <= firstPsn + zeroExtend(result.count);
+        committed <= committed + 1;
+    endrule
+
+    rule handleConfig (issued == committed);
         let req = cfgReqQ.first;
         cfgReqQ.deq;
         entries[req.index] <= req.entry;

@@ -47,6 +47,22 @@ function Bool rxRqDispositionIs(RxRqDisposition actual, RxRqDisposition expected
     return (pack(actual) & pack(expected)) != 0;
 endfunction
 
+// Radix-4 restoring division: compare precomputed multiples in parallel.
+// Invariant on entry: remainder < divisor; two quotient bits are committed.
+function Tuple2#(Bit#(26), Bit#(14)) rxRqDivideRadix4(
+        Bit#(26) quotient, Bit#(14) remainder,
+        Bit#(15) divisor, Bit#(15) twice, Bit#(15) thrice);
+    Bit#(16) wideTrial = {remainder, quotient[25:24]};
+    Bit#(15) trial = truncate(wideTrial);
+    Bool ge1 = trial >= divisor;
+    Bool ge2 = trial >= twice;
+    Bool ge3 = trial >= thrice;
+    Bit#(2) digit = ge3 ? 3 : ge2 ? 2 : ge1 ? 1 : 0;
+    Bit#(15) subtractor = ge3 ? thrice : ge2 ? twice : ge1 ? divisor : 0;
+    Bit#(14) nextRemainder = truncate(trial - subtractor);
+    return tuple2({quotient[23:0], digit}, nextRemainder);
+endfunction
+
 typedef enum { RQ_SCAN_SKIP, RQ_SCAN_AGE, RQ_SCAN_REQUEUE, RQ_SCAN_TIMEOUT }
     RxRqScanDisposition deriving(Bits, Eq, FShow);
 
@@ -121,7 +137,9 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
     Reg#(TxPsn) packetIndexReg <- mkRegU;
     Reg#(Bit#(26)) divQuotient <- mkRegU;
     Reg#(Bit#(14)) divRemainder <- mkRegU;
-    Reg#(Bit#(13)) divDivisor <- mkRegU;
+    Reg#(Bit#(15)) divDivisor <- mkRegU;
+    Reg#(Bit#(15)) divTwice <- mkRegU;
+    Reg#(Bit#(15)) divThrice <- mkRegU;
     Reg#(Bit#(5)) divStep <- mkRegU;
     Reg#(Bit#(38)) scaledMinus16Reg <- mkRegU;
     Reg#(Bit#(28)) twelveIndexReg <- mkRegU;
@@ -289,20 +307,23 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
             // legacy 的 CONT-FIRST=16，因此 ceil 分子 len-FIRST+CONT-1 精确等于 len+15。
             divQuotient <= zeroExtend(contextBytesReg) + 26'd15;
             divRemainder <= 0;
-            divDivisor <= contLimit;
+            Bit#(15) divisor = zeroExtend(contLimit);
+            divDivisor <= divisor;
+            divTwice <= divisor << 1;
+            divThrice <= (divisor << 1) + divisor;
             divStep <= 0;
             phase <= RQ_DIVIDE;
         end
     endrule
 
-    // 26 拍精确 restoring division，每拍仅一个 14-bit 比较/减法；普通 continuation 不进入此段。
+    // Thirteen cycles instead of26; denominator multiples were registered
+    // in prepareCount, avoiding two serial compare/subtract steps per cycle.
     rule divideCount(running && !failed && phase == RQ_DIVIDE);
-        Bit#(14) trial = {divRemainder[12:0], divQuotient[25]};
-        Bool subtract = trial >= zeroExtend(divDivisor);
-        Bit#(26) quotient = {divQuotient[24:0], pack(subtract)};
-        divRemainder <= subtract ? trial - zeroExtend(divDivisor) : trial;
+        match {.quotient, .remainder} = rxRqDivideRadix4(
+            divQuotient, divRemainder, divDivisor, divTwice, divThrice);
+        divRemainder <= remainder;
         divQuotient <= quotient;
-        if (divStep == 25) begin
+        if (divStep == 12) begin
             // 最大合法消息只有 137519 包，continuation 商不会溢出 18 bit。
             countMinusOneReg <= zeroExtend(quotient[17:0]);
             phase <= RQ_INDEX;

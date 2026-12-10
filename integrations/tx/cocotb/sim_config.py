@@ -26,3 +26,10 @@ TARGETS = {
         "cocotb_dir": "build/m0doorbellchain/cocotb",
     },
 }
+
+TARGETS["production"] = {
+    "hdl_toplevel": "mkTxTop",
+    "short_modules": ("tests.test_m0_doorbell_chain", "tests.test_tx_registered_boundary"),
+    "verilog_dir": "build/production/verilog",
+    "cocotb_dir": "build/production/cocotb",
+}

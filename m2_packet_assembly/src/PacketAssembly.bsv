@@ -13,6 +13,7 @@ import Vector :: *;
 
 import CommonTypes :: *;
 import TxTypes :: *;
+import PacketByteAligner :: *;
 
 // ---------------------------------------------------------------------------
 // 1024-bit byte aligner
@@ -27,6 +28,17 @@ typedef struct {
     Bit#(1024) data;
     Bit#(8)    length;
 } ResidualUpdate deriving(Bits, Eq, FShow);
+
+// The mask is byte-aligned. Parallel byte enables avoid a 1025-bit borrow
+// chain, including exact zero/full/over-width behavior for every 8-bit count.
+function Bit#(1024) maskAlignerBytes(Bit#(1024) data, Bit#(8) bytes);
+    Bit#(1024) result = 0;
+    for (Integer i = 0; i < 128; i = i + 1) begin
+        Bit#(8) value = data[(8*i+7):(8*i)];
+        result[(8*i+7):(8*i)] = fromInteger(i) < bytes ? value : 8'd0;
+    end
+    return result;
+endfunction
 
 interface ByteAlignerIfc;
     interface PipeIn#(MessagePayloadBeat) payloadIn;
@@ -136,8 +148,7 @@ module mkByteAligner(ByteAlignerIfc);
                 takenFromPayload < headAvail ? takenFromPayload : headAvail;
             tailTake = takenFromPayload - headTake;
             Bit#(11) headShift = 8 * zeroExtend(headAvail);
-            Bit#(1024) headData = qHead.data
-                & truncate((1025'h1 << headShift) - 1025'h1);
+            Bit#(1024) headData = maskAlignerBytes(qHead.data, headAvail);
             payloadData = headData;
 
             if (tailTake > 0) begin
@@ -147,9 +158,7 @@ module mkByteAligner(ByteAlignerIfc);
                 dynamicAssert(qTail.messageOffset ==
                         qHead.messageOffset + zeroExtend(headAvail),
                     "M2 payload stream has an offset gap");
-                Bit#(11) tailShift = 8 * zeroExtend(tailAvail);
-                tailData = qTail.data
-                    & truncate((1025'h1 << tailShift) - 1025'h1);
+                tailData = maskAlignerBytes(qTail.data, tailAvail);
                 payloadData = headData | (tailData << headShift);
                 deq2Req <= True;
             end else begin
@@ -169,10 +178,8 @@ module mkByteAligner(ByteAlignerIfc);
                 ? (tailData >> tailTakeShift)
                 : (payloadData >> takenShift))
             : (residual >> fromShift);
-        Bit#(11) residualShift = 8 * zeroExtend(newResidualLen);
         residualUpdateReq <= tagged Valid ResidualUpdate {
-            data: newResidual
-                & truncate((1025'h1 << residualShift) - 1025'h1),
+            data: maskAlignerBytes(newResidual, newResidualLen),
             length: newResidualLen
         };
 
@@ -203,6 +210,20 @@ endmodule
 // ---------------------------------------------------------------------------
 // Packetizer
 // ---------------------------------------------------------------------------
+
+typedef struct {
+    MessageContext ctx;
+    Bit#(24) numerator;
+    Bit#(10) divisor;
+    Bit#(10) remainder;
+    Bit#(24) quotient;
+    TxPsnCount mrcCount;
+} CountDivision deriving(Bits, Eq, FShow);
+
+typedef struct {
+    MessageContext ctx;
+    TxPsnCount count;
+} CountedContext deriving(Bits, Eq, FShow);
 
 typedef enum {
     P_IDLE,
@@ -266,19 +287,68 @@ module mkPacketAssemblyEngine(PacketAssemblyEngineIfc);
     Reg#(Bit#(13)) packetPayloadLength <- mkReg(0);
 
     FIFOF#(MessageContext) contextQ <- mkSizedFIFOF(8);
+    Vector#(25, FIFOF#(CountDivision)) countStages <- replicateM(mkSizedFIFOF(2));
+    FIFOF#(CountedContext) countedContextQ <- mkSizedFIFOF(2);
     FIFOF#(PacketDescriptor) descriptorQ <- mkSizedFIFOF(2);
-    FIFOF#(PacketPayloadBeat) payloadQ <- mkPipelineFIFOF;
-    ByteAlignerIfc aligner <- mkByteAligner;
+    PacketByteAlignerIfc aligner <- mkPacketByteAligner;
 
-    rule startMessage (state == P_IDLE && contextQ.notEmpty &&
-                       descriptorQ.notFull);
+    // Legacy count = 1 + floor((len + 15) / (PMTU - 12)). Divide both
+    // arguments by four, then process one numerator bit per registered stage.
+    // Elastic queues retain context ordering under arbitrary backpressure.
+    rule prepareCount;
         let ctx = contextQ.first;
-        let count = packetCountForContext(ctx);
+        Bit#(26) wideNumerator = zeroExtend(ctx.len) + 26'd15;
+        Bit#(10) divisor = 10'd1021;
+        case (ctx.pmtu)
+            0: divisor = 61;
+            1: divisor = 125;
+            2: divisor = 253;
+            3: divisor = 509;
+            default: noAction;
+        endcase
+        countStages[0].enq(CountDivision {
+            ctx: ctx, numerator: truncate(wideNumerator >> 2),
+            divisor: divisor, remainder: 0, quotient: 0,
+            mrcCount: packetCountForProfile(ctx.len, ctx.pmtu,
+                WIRE_MRC_IPV4_ECMP_NO_ICRC)
+        });
+        contextQ.deq;
+    endrule
+
+    for (Integer stage = 0; stage < 24; stage = stage + 1) begin
+        rule divideCount;
+            let v = countStages[stage].first;
+            Bit#(11) trial0 = {v.remainder, v.numerator[23]};
+            Bool bit0 = trial0 >= zeroExtend(v.divisor);
+            Bit#(10) rem0 = truncate(bit0 ? trial0 - zeroExtend(v.divisor) : trial0);
+            CountDivision next = v;
+            next.numerator = v.numerator << 1;
+            next.remainder = rem0;
+            next.quotient = (v.quotient << 1) | zeroExtend(pack(bit0));
+            countStages[stage+1].enq(next);
+            countStages[stage].deq;
+        endrule
+    end
+
+    rule finishCount;
+        let v = countStages[24].first;
+        countedContextQ.enq(CountedContext {
+            ctx: v.ctx,
+            count: v.ctx.len == 0 ? 0 :
+                (v.ctx.wireProfile == WIRE_MRC_IPV4_ECMP_NO_ICRC
+                    ? v.mrcCount : 18'd1 + truncate(v.quotient))
+        });
+        countStages[24].deq;
+    endrule
+
+    rule startMessage (state == P_IDLE && countedContextQ.notEmpty &&
+                       descriptorQ.notFull);
+        let prepared = countedContextQ.first;
+        let ctx = prepared.ctx;
+        let count = prepared.count;
         Bit#(65) remoteEnd = zeroExtend(ctx.remoteAddr) +
             zeroExtend(ctx.len) - 1;
         dynamicAssert(ctx.len != 0, "M2 zero-length messages are unsupported");
-        dynamicAssert(aligner.residualBytes == 0,
-            "M2 stale aligner residual at message start");
         dynamicAssert(remoteEnd[64] == 0, "M2 remote address range overflow");
         dynamicAssert(ctx.pmtu <= 4, "M2 invalid PMTU code");
         dynamicAssert(isSupportedWireProfile(ctx.wireProfile),
@@ -293,7 +363,7 @@ module mkPacketAssemblyEngine(PacketAssemblyEngineIfc);
             dynamicAssert(ctx.psnCount >= count,
                 "M2 reserved PSN range is smaller than packet count");
 
-        contextQ.deq;
+        countedContextQ.deq;
         ctxLatch <= ctx;
         packetIndex <= 0;
         packetCount <= count;
@@ -330,30 +400,35 @@ module mkPacketAssemblyEngine(PacketAssemblyEngineIfc);
         ? packetRemaining : 13'd128;
     Bit#(8) requested = truncate(requested13);
 
-    rule emitPayload (state == P_PAYLOAD && payloadQ.notFull &&
-                      aligner.supplyBytes >= zeroExtend(requested));
-        let aligned <- aligner.request(
-            requested, ctxLatch.requestId, messageOffset);
-        let packetEnd = packetRemaining == zeroExtend(requested);
+    rule emitPayload (state == P_PAYLOAD);
+        Bool packetEnd = packetRemaining <= 13'd128;
         let messageLeft = messageRemaining - zeroExtend(requested);
         let packetSop = packetRemaining == packetPayloadLength;
 
-        payloadQ.enq(PacketPayloadBeat {
+        Bit#(8) endOffset = zeroExtend(messageOffset[6:0]) + requested;
+        Bool crossesBeat = endOffset > 128;
+        Bool messageEnd = messageRemaining == zeroExtend(requested);
+        aligner.requestIn.enq(PacketAlignmentRequest {
+            need: requested, offset: messageOffset,
+            crossesBeat: crossesBeat,
+            consumeHead: messageEnd || endOffset >= 128,
+            consumeBoth: messageEnd && crossesBeat,
+            meta: PacketPayloadBeat {
             requestId: ctxLatch.requestId,
             psn: ctxLatch.startPsn + zeroExtend(packetIndex),
-            data: aligned.data,
-            keep: byteMask128(requested),
+            data: 0,
+            keep: packetKeep128(requested),
             sop: pack(packetSop),
             eop: pack(packetEnd)
-        });
+        }});
 
         messageRemaining <= messageLeft;
         messageOffset <= messageOffset + zeroExtend(requested);
 
         if (packetEnd) begin
-            if (messageLeft == 0) begin
-                // 最后一次 request 精确消费 canonical EOP，aligner residual
-                // 已经为空，因此直接返回 idle，不再插入固定气泡。
+            if (messageEnd) begin
+                // Requests remain ordered across messages while prior payload
+                // traverses the alignment pipeline; do not flush live data.
                 state <= P_IDLE;
             end else begin
                 Bit#(13) limit = packetPayloadLimitForProfile(
@@ -366,14 +441,15 @@ module mkPacketAssemblyEngine(PacketAssemblyEngineIfc);
                 state <= P_DESCRIPTOR;
             end
         end else begin
-            packetRemaining <= packetRemaining - zeroExtend(requested);
+            // This branch always consumes a full beat; avoid a variable subtract.
+            packetRemaining <= packetRemaining - 13'd128;
         end
     endrule
 
     interface contextIn = toPipeIn(contextQ);
     interface payloadIn = aligner.payloadIn;
     interface descriptorOut = toPipeOut(descriptorQ);
-    interface payloadOut = toPipeOut(payloadQ);
+    interface payloadOut = aligner.payloadOut;
 endmodule
 
 endpackage

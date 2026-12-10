@@ -1,6 +1,10 @@
 package require ::quartus::project
 package require ::quartus::sta
-if {$argc != 1} { error "Usage: <project-without-extension>" }
+if {$argc < 1 || $argc > 2} { error "Usage: <project-without-extension> ?target-mhz?" }
+set target_mhz 400
+if {$argc == 2} { set target_mhz [lindex $argv 1] }
+if {![string is double -strict $target_mhz] || $target_mhz < 50 || $target_mhz > 1000} { error "Invalid target MHz" }
+set expected_period [expr {floor(1000000.0 / $target_mhz + 1.0e-9) / 1000.0}]
 set project [file normalize [lindex $argv 0]]
 set out [file join [file dirname $project] timing_reports]
 if {[file exists $out]} { error "Refusing to overwrite timing reports: $out" }
@@ -12,8 +16,8 @@ update_timing_netlist
 set clocks [get_clocks *]
 if {[get_collection_size $clocks] != 1} { error "Expected exactly one clock" }
 foreach_in_collection clk $clocks {
-    if {[get_clock_info $clk -name] ne "rx_clk" || abs([get_clock_info $clk -period] - 2.5) > 0.00001} {
-        error "Expected rx_clk at 400 MHz"
+    if {[get_clock_info $clk -name] ne "rx_clk" || abs([get_clock_info $clk -period] - $expected_period) > 0.00001} {
+        error "Expected rx_clk at $target_mhz MHz"
     }
 }
 report_clocks -file [file join $out clocks.rpt]

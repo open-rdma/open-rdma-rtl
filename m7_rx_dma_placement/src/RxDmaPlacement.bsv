@@ -19,6 +19,23 @@ function Bit#(32) rxDmaByteMask(Bit#(6) bytes);
     return mask;
 endfunction
 
+typedef struct {
+    Bit#(8) wordIndex;
+    Bit#(5) alignment;
+    Bit#(32) mask;
+    Bit#(1) sop;
+    Bit#(1) eop;
+} RxDmaReadToken deriving(Bits, Eq, FShow);
+
+typedef struct {
+    Bit#(312) window;
+    Bit#(3) alignment;
+    Bit#(32) mask;
+    Bit#(1) sop;
+    Bit#(1) eop;
+    Bool valid;
+} RxDmaAlignedToken deriving(Bits, Eq, FShow);
+
 // 定义一条 lane 的 DMA 放置模块对外接口
 interface RxDmaLaneIfc;
     method Action configureEpoch(RxEpoch value);
@@ -55,19 +72,19 @@ module mkRxDmaLane#(RxLaneId lane)(RxDmaLaneIfc);
     Reg#(Bool) descriptorSent <- mkReg(False);
     Reg#(Bool) descriptorAccepted <- mkReg(False);
     Reg#(Bool) payloadAccepted <- mkReg(False);
-    Reg#(Bool) waitingRead <- mkReg(False);
     Reg#(Bool) payloadDone <- mkReg(False);
+    Reg#(Bool) completionPending <- mkReg(False);
+    Reg#(Bit#(4)) completionSeqMatches <- mkRegU;
+    Reg#(Bool) completionMetaMatches <- mkRegU;
+    Reg#(Bool) completionSuccess <- mkRegU;
     Reg#(RxAdmittedPacket) current <- mkReg(unpack(0));
     Reg#(Bit#(13)) payloadOffset <- mkReg(0);
-    Reg#(Bit#(8)) expectedWord <- mkReg(0);
-    Reg#(Bit#(5)) alignment <- mkRegU;
-    Reg#(Bit#(13)) nextPayloadOffset <- mkRegU;
-    Reg#(Bit#(32)) beatMask <- mkRegU;
-    Reg#(Bit#(1)) beatSop <- mkRegU;
-    Reg#(Bit#(1)) beatEop <- mkRegU;
-    Reg#(Bool) alignmentPending <- mkReg(False);
-    // 粗移位后仅需保留 256 + 7*8 bit，供下一拍细移位。
-    Reg#(Bit#(312)) alignedWindow <- mkRegU;
+    Reg#(Bool) readsIssued <- mkReg(False);
+    // Eight metadata credits bound outstanding memory requests. Ordinary
+    // FIFOs isolate ready paths; every pipeline token stalls atomically.
+    FIFOF#(RxDmaReadToken) readTokens <- mkSizedFIFOF(8);
+    FIFOF#(RxDmaAlignedToken) checkedReads <- mkFIFOF;
+    FIFOF#(RxDmaAlignedToken) alignedReads <- mkFIFOF;
 
     // 开始处理新包：当空闲且 epoch 已配置时，从 admittedQ 取出一个包开始处理。
     rule beginPacket(!failed && epochConfigured && !active);
@@ -85,8 +102,7 @@ module mkRxDmaLane#(RxLaneId lane)(RxDmaLaneIfc);
             descriptorSent <= False;
             descriptorAccepted <= False;
             payloadAccepted <= False;
-            waitingRead <= False;
-            alignmentPending <= False;
+            readsIssued <= False;
             payloadDone <= False;
             active <= True;
         end
@@ -100,71 +116,77 @@ module mkRxDmaLane#(RxLaneId lane)(RxDmaLaneIfc);
         descriptorSent <= True;
     endrule
 
-    // 请求时预存 metadata，使数据对齐路径不再串接长度运算。
-    rule requestPayload(!failed && active && descriptorAccepted
-            && !waitingRead && !alignmentPending && !payloadDone);
+    // Issue independently of prior responses. Metadata queue space supplies
+    // request credits and prevents unbounded read-ahead under output stalls.
+    rule requestPayload(!failed && active && descriptorAccepted && !readsIssued);
         Bit#(13) bytePosition = zeroExtend(current.payloadStart) + payloadOffset;
         Bit#(8) word = truncate(bytePosition >> rxDmaWordShift);
         Bit#(13) remaining = current.payloadBytes - payloadOffset;
         Bool lastBeat = remaining <= fromInteger(rxDmaWordBytes);
         Bit#(6) take = lastBeat ? truncate(remaining) : fromInteger(rxDmaWordBytes);
-        Bit#(13) nextOffset = lastBeat ? current.payloadBytes
-            : payloadOffset + fromInteger(rxDmaWordBytes);
-        readRequestQ.enq(RxPayloadReadRequest{tag:current.payloadTag,
-            wordIndex:word});
-        expectedWord <= word;
-        alignment <= truncate(bytePosition);
-        nextPayloadOffset <= nextOffset;
-        beatMask <= rxDmaByteMask(take);
-        beatSop <= pack(payloadOffset == 0);
-        beatEop <= pack(lastBeat);
-        waitingRead <= True;
+        readRequestQ.enq(RxPayloadReadRequest{tag:current.payloadTag, wordIndex:word});
+        readTokens.enq(RxDmaReadToken{wordIndex:word, alignment:truncate(bytePosition),
+            mask:rxDmaByteMask(take), sop:pack(payloadOffset == 0), eop:pack(lastBeat)});
+        payloadOffset <= lastBeat ? current.payloadBytes : payloadOffset + fromInteger(rxDmaWordBytes);
+        if (lastBeat) readsIssued <= True;
     endrule
 
-    // 处理 RxPacketBuffer 返回的读响应，提取 payload 并生成 DMA 负载 beat。
-    rule consumePayloadRead(!failed && active && waitingRead);
+    rule capturePayloadRead(!failed && active);
         let response = readResponseQ.first;
+        let token = readTokens.first;
+        Bit#(512) window = {response.high, response.low};
+        Bit#(8) shift = {token.alignment[4:3], 6'b0};
+        checkedReads.enq(RxDmaAlignedToken{window:truncate(window >> shift),
+            alignment:token.alignment[2:0], mask:token.mask, sop:token.sop, eop:token.eop,
+            valid:response.valid && response.tag == current.payloadTag
+                && response.wordIndex == token.wordIndex});
         readResponseQ.deq;
-        Bool valid = response.valid && response.tag == current.payloadTag
-            && response.wordIndex == expectedWord;
-        if (!valid) begin
-            errorQ.enq(RxError{qpn:current.qpn, psn:current.psn,
-                code:RX_DMA_BAD_PAYLOAD});
-            releaseQ.enq(RxBufferRelease{tag:current.payloadTag});
-            waitingRead <= False;
-            active <= False;
-            failed <= True;
-        end
-        else begin
-            Bit#(512) window = {response.high, response.low};
-            Bit#(8) coarseShift = {alignment[4:3], 6'b0};
-            alignedWindow <= truncate(window >> coarseShift);
-            waitingRead <= False;
-            alignmentPending <= True;
-        end
+        readTokens.deq;
     endrule
 
-    // 分隔 16/8-byte 与 4/2/1-byte 选择网络，反压时保留整个 token。
-    // Pending 不是 waitingRead：额外响应与 early completion 仍须报错。
-    (* descending_urgency = "rejectUnexpectedCompletion, rejectUnexpectedRead, emitAlignedPayload" *)
-    rule emitAlignedPayload(!failed && active && alignmentPending);
-        Bit#(6) fineShift = {alignment[2:0], 3'b0};
-        payloadQ.enq(RxDmaPayloadBeat{globalSeq:current.globalSeq,
-            epoch:currentEpoch, data:truncate(alignedWindow >> fineShift),
-            be:beatMask, sop:beatSop, eop:beatEop});
-        payloadOffset <= nextPayloadOffset;
-        alignmentPending <= False;
-        if (beatEop == 1)
-            payloadDone <= True;
+    rule consumePayloadRead(!failed && active && checkedReads.first.valid);
+        alignedReads.enq(checkedReads.first);
+        checkedReads.deq;
+    endrule
+    rule rejectBadPayloadRead(!failed && active && !checkedReads.first.valid);
+        checkedReads.deq;
+        errorQ.enq(RxError{qpn:current.qpn, psn:current.psn, code:RX_DMA_BAD_PAYLOAD});
+        releaseQ.enq(RxBufferRelease{tag:current.payloadTag});
+        active <= False;
+        failed <= True;
     endrule
 
-    // 当负载已全部发出且被 DMA 接受后，等待 DMA 完成，产生退休信号。
-    rule finishPacket(!failed && active && payloadDone && payloadAccepted);
+    (* descending_urgency = "rejectUnexpectedCompletion, rejectUnexpectedRead, rejectBadPayloadRead, captureCompletion, beginPacket, emitAlignedPayload" *)
+    rule emitAlignedPayload(!failed && active);
+        let token = alignedReads.first;
+        Bit#(6) shift = {token.alignment, 3'b0};
+        payloadQ.enq(RxDmaPayloadBeat{globalSeq:current.globalSeq, epoch:currentEpoch,
+            data:truncate(token.window >> shift), be:token.mask, sop:token.sop, eop:token.eop});
+        alignedReads.deq;
+        if (token.eop == 1) payloadDone <= True;
+    endrule
+
+    // Preserve the complete identity check, but register its small parallel
+    // comparisons before retire/error arbitration. Current/epoch stay stable
+    // while this transaction is active, including output backpressure.
+    rule captureCompletion(!failed && active && payloadDone && payloadAccepted
+            && !completionPending);
         let completion = completionQ.first;
         completionQ.deq;
-        Bool identityOk = completion.globalSeq == current.globalSeq
-            && completion.epoch == currentEpoch && completion.lane == lane;
-        if (!identityOk || !completion.success) begin
+        Vector#(4, Bit#(16)) received = unpack(completion.globalSeq);
+        Vector#(4, Bit#(16)) expected = unpack(current.globalSeq);
+        Bit#(4) sequenceMatches = 0;
+        for (Integer i = 0; i < 4; i = i + 1)
+            sequenceMatches[i] = pack(received[i] == expected[i]);
+        completionSeqMatches <= sequenceMatches;
+        completionMetaMatches <= completion.epoch == currentEpoch && completion.lane == lane;
+        completionSuccess <= completion.success;
+        completionPending <= True;
+    endrule
+
+    rule finishPacket(!failed && active && payloadDone && payloadAccepted && completionPending);
+        Bool identityOk = completionSeqMatches == '1 && completionMetaMatches;
+        if (!identityOk || !completionSuccess) begin
             errorQ.enq(RxError{qpn:current.qpn, psn:current.psn,
                 code:identityOk ? RX_DMA_FAILED : RX_DMA_BAD_COMPLETION});
             failed <= True;
@@ -179,6 +201,7 @@ module mkRxDmaLane#(RxLaneId lane)(RxDmaLaneIfc);
                 messageBytes:current.messageBytes});
         end
         releaseQ.enq(RxBufferRelease{tag:current.payloadTag});
+        completionPending <= False;
         active <= False;
         payloadDone <= False;
     endrule
@@ -192,19 +215,17 @@ module mkRxDmaLane#(RxLaneId lane)(RxDmaLaneIfc);
             psn:active ? current.psn : 0, code:RX_DMA_BAD_COMPLETION});
         if (active)
             releaseQ.enq(RxBufferRelease{tag:current.payloadTag});
-        alignmentPending <= False;
         active <= False;
         failed <= True;
     endrule
 
     // 处理意外的读响应，即在没有活动包或不在等待读响应时收到的读响应。
-    rule rejectUnexpectedRead(!failed && readResponseQ.notEmpty && !waitingRead);
+    rule rejectUnexpectedRead(!failed && readResponseQ.notEmpty && !readTokens.notEmpty);
         readResponseQ.deq;
         errorQ.enq(RxError{qpn:active ? current.qpn : 0,
             psn:active ? current.psn : 0, code:RX_DMA_BAD_PAYLOAD});
         if (active)
             releaseQ.enq(RxBufferRelease{tag:current.payloadTag});
-        alignmentPending <= False;
         active <= False;
         failed <= True;
     endrule
@@ -212,7 +233,8 @@ module mkRxDmaLane#(RxLaneId lane)(RxDmaLaneIfc);
     // 配置 epoch，仅在非活跃时允许。
     method Action configureEpoch(RxEpoch value) if (!active);
         currentEpoch <= value;
-        epochConfigured <= True;
+        if (!epochConfigured)
+            epochConfigured <= True;
     endmethod
     // 自定义 admittedIn，只有不失败、epoch 已配置、队列不满时才允许入队。
     interface admittedIn = interface PipeIn;
@@ -247,7 +269,15 @@ module mkRxDmaLane#(RxLaneId lane)(RxDmaLaneIfc);
         method Bit#(1) notEmpty = pack(payloadQ.notEmpty);
     endinterface;
     interface completionIn = toPipeIn(completionQ);
-    interface readRequestOut = toPipeOut(readRequestQ);
+    interface readRequestOut = interface PipeOut;
+        method RxPayloadReadRequest first if (!failed && readRequestQ.notEmpty);
+            return readRequestQ.first;
+        endmethod
+        method Action deq if (!failed && readRequestQ.notEmpty);
+            readRequestQ.deq;
+        endmethod
+        method Bit#(1) notEmpty = pack(!failed && readRequestQ.notEmpty);
+    endinterface;
     interface readResponseIn = toPipeIn(readResponseQ);
     interface releaseOut = toPipeOut(releaseQ);
     interface completedOut = toPipeOut(completedQ);

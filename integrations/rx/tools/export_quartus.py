@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export the unmodified production RX and a registered OOC timing boundary."""
+"""Export production RX with auditable primitive mappings and an OOC boundary."""
 from __future__ import annotations
 
 import argparse
@@ -11,9 +11,38 @@ import runpy
 import shutil
 
 
-def export(bsc: str, tools: Path, bdir: Path, output: Path, fifo_logic: bool = False) -> dict:
+def map_m4_control_fifos(top_text: str, fifo_text: str, include_wire: bool = False) -> tuple[str, str, list[str]]:
+    """Specialize selected M4 FIFO instances; retain exact logic/parameters."""
+    queues = ("inQ", "releaseQ", "wireQ") if include_wire else ("inQ", "releaseQ")
+    expected = {f"buffer_lanes_{lane}_{queue}" for lane in range(4) for queue in queues}
+    selected = []
+    pattern = (r"\bSizedFIFO(?P<params>\s*#\([^;]*?\))(?P<space>\s+)"
+               rf"(?P<name>buffer_lanes_[0-3]_(?:{'|'.join(queues)}))(?P<open>\s*\()")
+
+    def specialize(match: re.Match) -> str:
+        selected.append(match["name"])
+        return "SizedFIFOLogic" + match["params"] + match["space"] + match["name"] + match["open"]
+
+    mapped = re.sub(pattern, specialize, top_text, flags=re.S)
+    if set(selected) != expected or len(selected) != len(expected):
+        raise RuntimeError(f"Expected exactly {len(expected)} M4 FIFOs, found {selected}")
+    variant, modules = re.subn(r"\bmodule\s+SizedFIFO\s*\(", "module SizedFIFOLogic(", fifo_text)
+    variant, arrays = re.subn(
+        r"(?m)^(\s*)(reg\s+\[p1width\s*-\s*1\s*:\s*0\]\s+arr\[)",
+        r'\1(* ramstyle = "logic" *) \2', variant)
+    if modules != 1 or arrays != 1:
+        raise RuntimeError("Unrecognized SizedFIFO module/array declaration")
+    if mapped.replace("SizedFIFOLogic", "SizedFIFO") != top_text:
+        raise RuntimeError("FIFO specialization changed more than module selection")
+    return mapped, variant, sorted(selected)
+
+
+def export(bsc: str, tools: Path, bdir: Path, output: Path, fifo_logic: bool = False,
+           logic_fifo_profile: str = "none") -> dict:
     if output.exists():
         raise RuntimeError(f"Refusing to replace existing bundle: {output}")
+    if logic_fifo_profile not in {"none", "m4-control", "m4-ingress", "rx-control"} or (fifo_logic and logic_fifo_profile != "none"):
+        raise RuntimeError("Choose either global FIFO logic or a selective mapping profile")
     helpers = runpy.run_path(str(tools / "export_quartus_rtl.py"))
     bsc_path = helpers["executable_path"](bsc)
     sources = helpers["collect_sources"](
@@ -77,8 +106,24 @@ def export(bsc: str, tools: Path, bdir: Path, output: Path, fifo_logic: bool = F
         if count != 1:
             raise RuntimeError("Unrecognized SizedFIFO array declaration")
         fifo.write_text(contents)
+    extra_names, logic_fifo_instances = [], []
+    if logic_fifo_profile != "none":
+        mapped, variant, logic_fifo_instances = map_m4_control_fifos(text, (rtl / "SizedFIFO.v").read_text(),
+                                                                     include_wire=logic_fifo_profile in {"m4-ingress", "rx-control"})
+        (rtl / "mkRxTop.v").write_text(mapped)
+        (rtl / "SizedFIFOLogic.v").write_text(variant)
+        extra_names.append("SizedFIFOLogic.v")
+    if logic_fifo_profile == "rx-control":
+        lane_source = by_name["mkRxDmaLane.v"].read_text()
+        lane_mapped, count = re.subn(
+            r"\bSizedFIFO(?P<params>\s*#\([^;]*?\))(?P<space>\s+)completionQ(?P<open>\s*\()",
+            r"SizedFIFOLogic\g<params>\g<space>completionQ\g<open>", lane_source, flags=re.S)
+        if count != 1 or lane_mapped.replace("SizedFIFOLogic", "SizedFIFO") != lane_source:
+            raise RuntimeError("Expected one unchanged M7 completion FIFO specialization")
+        (rtl / "mkRxDmaLane.v").write_text(lane_mapped)
+        logic_fifo_instances.extend(f"dma_lanes_{lane}|completionQ" for lane in range(4))
     (rtl / "rx_core_benchmark.v").write_text(wrapper, encoding="ascii")
-    names = sorted([*by_name, "rx_core_benchmark.v"])
+    names = sorted([*by_name, "rx_core_benchmark.v", *extra_names])
     (output / "rx.f").write_text("".join(f"rtl/{name}\n" for name in names))
     (output / "rx.qip").write_text("".join(
         f"set_global_assignment -name VERILOG_FILE [file join $::quartus(qip_path) rtl {name}]\n"
@@ -88,6 +133,10 @@ def export(bsc: str, tools: Path, bdir: Path, output: Path, fifo_logic: bool = F
         "top": "rx_core_benchmark", "production_top": "mkRxTop",
         "scope": "Complete production M4-M8, registered OOC boundary, NOT board I/O sign-off",
         "internal_paths_excluded": False, "fifo_logic": fifo_logic, "rtl": names,
+        "logic_fifo_profile": logic_fifo_profile, "logic_fifo_instances": logic_fifo_instances,
+        "bsc_top_sha256": hashlib.sha256(by_name["mkRxTop.v"].read_bytes()).hexdigest(),
+        "bsc_source_sha256": {name: hashlib.sha256(by_name[name].read_bytes()).hexdigest()
+                              for name in ("mkRxTop.v", "mkRxDmaLane.v")},
         "input_bits": sum(int(m) - int(l) + 1 if m else 1 for d, m, l, _ in ports if d == "input"),
         "output_bits": sum(int(m) - int(l) + 1 if m else 1 for d, m, l, _ in ports if d == "output"),
         "sha256": {name: hashlib.sha256((rtl / name).read_bytes()).hexdigest() for name in names},
@@ -104,8 +153,10 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--fifo-logic", action="store_true",
                         help="Match M4 timing flow: implement private SizedFIFO arrays in logic")
+    parser.add_argument("--logic-fifo-profile", choices=("none", "m4-control", "m4-ingress", "rx-control"), default="none")
     args = parser.parse_args()
-    print(json.dumps(export(args.bsc, args.reference_tools.resolve(), args.bdir, args.output.resolve(), args.fifo_logic), indent=2))
+    print(json.dumps(export(args.bsc, args.reference_tools.resolve(), args.bdir, args.output.resolve(),
+                            args.fifo_logic, args.logic_fifo_profile), indent=2))
 
 
 if __name__ == "__main__":

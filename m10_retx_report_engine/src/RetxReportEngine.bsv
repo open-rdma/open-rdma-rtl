@@ -36,8 +36,9 @@ module mkRetxReportEngine(RetxReportEngineIfc);
     FIFOF#(RetxOnDemandReqHw) onDemandEchoQ <- mkSizedFIFOF(4);
 
     Reg#(Phase) phase <- mkReg(IDLE);
-    Reg#(RetxSnapshotHdrHw) hdr <- mkReg(unpack(0));
-    Reg#(Vector#(16, RetxHoleEntry)) entries <- mkReg(unpack(0));
+    // Phase/count expose only metadata and entries written by this capture.
+    Reg#(RetxSnapshotHdrHw) hdr <- mkRegU;
+    Reg#(Vector#(16, RetxHoleEntry)) entries <- mkRegU;
     Reg#(Bit#(5)) count <- mkReg(0);
     Reg#(Bit#(5)) cursor <- mkReg(0);
     Reg#(Bit#(32)) pendingGen <- mkReg(0);

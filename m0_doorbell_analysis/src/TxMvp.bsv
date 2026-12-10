@@ -90,7 +90,8 @@ module mkProcessSubmission(ProcessSubmissionIfc);
     Reg#(TxRequestId) nextRequestId <- mkReg(0);
     FIFOF#(TxWorkRequest) workQ <- mkSizedFIFOF(2);
     FIFOF#(TxWorkRequest) pendingMrQ <- mkSizedFIFOF(2);
-    FIFOF#(MrAdmittedRequest) pendingQpQ <- mkSizedFIFOF(2);
+    // Cover the packet-count pipeline latency without starving the TX path.
+    FIFOF#(MrAdmittedRequest) pendingQpQ <- mkSizedFIFOF(4);
     FIFOF#(ParsedTxRequest) parsedQ <- mkSizedFIFOF(2);
 
     // MR Table side service: request and ordered response.
@@ -173,6 +174,20 @@ interface AddressTranslatorIfc;
     interface PipeOut#(TranslatedPageFragment) pageFragmentOut;
 endinterface
 
+typedef struct {
+    Bit#(64) currentVa;
+    Bit#(64) currentRemoteAddr;
+    TxLength remaining;
+} PreparedPageAddress deriving(Bits, Eq, FShow);
+
+typedef struct {
+    Bit#(64) currentRemoteAddr;
+    TxLength remaining;
+    Bit#(21) pageOffset;
+    Bit#(22) toPageEnd;
+    Bit#(64) virtualPageIndex;
+} PreparedPageGeometry deriving(Bits, Eq, FShow);
+
 module mkAddressTranslator(AddressTranslatorIfc);
     // Main pipeline: parsed request -> pending page context -> physical page fragment.
     // translatedBytes tracks the current message while its pages are emitted in order.
@@ -185,36 +200,64 @@ module mkAddressTranslator(AddressTranslatorIfc);
     FIFOF#(PgtQueryReq) pgtReqQ <- mkSizedFIFOF(1);
     FIFOF#(PgtQueryResp) pgtRespQ <- mkSizedFIFOF(1);
 
+    Reg#(Bool) pageActive <- mkReg(False);
+    FIFOF#(PreparedPageAddress) addresses <- mkFIFOF;
+    FIFOF#(PreparedPageGeometry) geometry <- mkFIFOF;
+
+    // Keep the head request stable until its PGT response commits progress.
+    // Separate address addition, page geometry, and fragment admission.
+    rule prepareAddress (!pageActive);
+        let parsed = parsedQ.first;
+        Bit#(64) completed = zeroExtend(translatedBytes);
+        dynamicAssert(translatedBytes < parsed.len, "TX MVP invalid translation progress");
+        addresses.enq(PreparedPageAddress {
+            currentVa: parsed.localVa + completed,
+            currentRemoteAddr: parsed.remoteAddr + completed,
+            remaining: parsed.len - translatedBytes
+        });
+        pageActive <= True;
+    endrule
+
+    rule prepareGeometry;
+        let parsed = parsedQ.first;
+        let address = addresses.first;
+        Bit#(21) pageOffset = parsed.pageShift == 12
+            ? zeroExtend(address.currentVa[11:0]) : address.currentVa[20:0];
+        Bit#(22) pageBytes = parsed.pageShift == 12 ? 4096 : 2097152;
+        // Preserve the original 64-bit subtraction's borrow on invalid ranges.
+        Bit#(53) index4k = zeroExtend(address.currentVa[63:12]) - zeroExtend(parsed.mrBaseVa[63:12]);
+        Bit#(44) index2m = zeroExtend(address.currentVa[63:21]) - zeroExtend(parsed.mrBaseVa[63:21]);
+        dynamicAssert(txPageShiftIsValid(parsed.pageShift), "TX MVP unsupported page size");
+        geometry.enq(PreparedPageGeometry {
+            currentRemoteAddr: address.currentRemoteAddr,
+            remaining: address.remaining,
+            pageOffset: pageOffset,
+            toPageEnd: pageBytes - zeroExtend(pageOffset),
+            virtualPageIndex: parsed.pageShift == 12 ? signExtend(index4k) : signExtend(index2m)
+        });
+        addresses.deq;
+    endrule
+
     rule issuePgtQuery;
         let parsed = parsedQ.first;
-        Bit#(64) pageBytes = txPageBytes(parsed.pageShift);
-        Bit#(64) pageMask = pageBytes - 1;
-        Bit#(64) completed = zeroExtend(translatedBytes);
-        Bit#(64) currentVa = parsed.localVa + completed;
-        Bit#(64) currentRemoteAddr = parsed.remoteAddr + completed;
-        Bit#(64) remaining = zeroExtend(parsed.len) - completed;
-        Bit#(64) pageOffset = currentVa & pageMask;
-        Bit#(64) toPageEnd = pageBytes - pageOffset;
-        Bit#(64) fragmentWide = remaining < toPageEnd ? remaining : toPageEnd;
-        TxLength fragmentLen = truncate(fragmentWide);
-        Bit#(1) lastFragment = pack(fragmentWide == remaining);
-        Bit#(64) virtualPageIndex =
-            (currentVa >> parsed.pageShift) -
-            (parsed.mrBaseVa >> parsed.pageShift);
-        Bit#(64) pteIndex = zeroExtend(parsed.pgtOffset) + virtualPageIndex;
+        let page = geometry.first;
+        TxLength toPageEnd = zeroExtend(page.toPageEnd);
+        Bit#(1) lastFragment = pack(page.remaining <= toPageEnd);
+        TxLength fragmentLen = lastFragment == 1 ? page.remaining : toPageEnd;
+        Bit#(64) pteIndex = zeroExtend(parsed.pgtOffset) + zeroExtend(page.virtualPageIndex);
 
-        dynamicAssert(pageBytes != 0, "TX MVP unsupported page size");
-        dynamicAssert(fragmentWide != 0, "TX MVP zero-length page fragment");
+        dynamicAssert(fragmentLen != 0, "TX MVP zero-length page fragment");
         pendingQ.enq(PendingPgtFragment {
             parsed: parsed,
-            pageOffset: pageOffset,
-            currentRemoteAddr: currentRemoteAddr,
+            pageOffset: zeroExtend(page.pageOffset),
+            currentRemoteAddr: page.currentRemoteAddr,
             fragmentLen: fragmentLen,
             isFirst: pack(translatedBytes == 0),
             isLast: lastFragment,
             pteIndex: pteIndex
         });
         pgtReqQ.enq(PgtQueryReq { pteIndex: pteIndex });
+        geometry.deq;
     endrule
 
     rule completePgtQuery;
@@ -252,6 +295,7 @@ module mkAddressTranslator(AddressTranslatorIfc);
             isLast: pending.isLast
         });
         translatedBytes <= nextTranslatedBytes;
+        pageActive <= False;
         if (pending.isLast == 1) begin
             parsedQ.deq;
         end
@@ -275,30 +319,43 @@ module mkPhysicalDmaBurstSplitter(PhysicalDmaBurstSplitterIfc);
     FIFOF#(TranslatedPageFragment) pageQ <- mkSizedFIFOF(2);
     FIFOF#(TxDmaReadRequest) dmaQ <- mkSizedFIFOF(2);
 
-    rule emitBurst;
+    Reg#(Bool) burstPrepared <- mkReg(False);
+    Reg#(Bit#(64)) preparedPhysical <- mkRegU;
+    Reg#(Bit#(64)) preparedRemote <- mkRegU;
+    Reg#(TxLength) preparedRemaining <- mkRegU;
+    Reg#(Bit#(11)) preparedLimit <- mkRegU;
+
+    // Split address/boundary calculation from the progress update. The
+    // bounded two-cycle burst schedule removes the combinational feedback.
+    rule prepareBurst (!burstPrepared);
         let page = pageQ.first;
         Bit#(64) consumed = zeroExtend(pageConsumed);
         Bit#(64) currentPhysicalAddr = page.physicalAddr + consumed;
-        Bit#(64) currentRemoteAddr = page.remoteAddr + consumed;
-        Bit#(64) remaining = zeroExtend(page.len) - consumed;
-        Bit#(64) toPhysical4KiBBoundary = 64'd4096 - zeroExtend(currentPhysicalAddr[11:0]);
-        Bit#(64) burstWide = remaining < 64'd1024 ? remaining : 64'd1024;
-        Bit#(64) boundedBurstWide = burstWide < toPhysical4KiBBoundary
-            ? burstWide
-            : toPhysical4KiBBoundary;
-        TxLength burstLen = truncate(boundedBurstWide);
-        Bit#(1) pageFinished = pack(boundedBurstWide == remaining);
+        Bit#(11) lowOffset = zeroExtend(currentPhysicalAddr[9:0]);
+        Bit#(11) limit = currentPhysicalAddr[11:10] == 3
+            ? 11'd1024 - lowOffset : 11'd1024;
+        dynamicAssert(pageConsumed < page.len, "TX MVP invalid DMA progress");
+        preparedPhysical <= currentPhysicalAddr;
+        preparedRemote <= page.remoteAddr + consumed;
+        preparedRemaining <= page.len - pageConsumed;
+        preparedLimit <= limit;
+        burstPrepared <= True;
+    endrule
+
+    rule emitBurst (burstPrepared);
+        let page = pageQ.first;
+        TxLength limit = zeroExtend(preparedLimit);
+        Bit#(1) pageFinished = pack(preparedRemaining <= limit);
+        TxLength burstLen = pageFinished == 1 ? preparedRemaining : limit;
         Bit#(1) messageFinished = page.isLast & pageFinished;
         TxLength nextPageConsumed = pageFinished == 1
-            ? 0
-            : pageConsumed + burstLen;
+            ? 0 : pageConsumed + limit;
         TxDmaSeq followingDmaSeq = messageFinished == 1
-            ? 0
-            : nextDmaSeq + 1;
+            ? 0 : nextDmaSeq + 1;
 
-        dynamicAssert(remaining != 0, "TX MVP zero-length DMA remainder");
-        dynamicAssert(boundedBurstWide != 0, "TX MVP zero-length DMA burst");
-        dynamicAssert(boundedBurstWide <= 64'd1024, "TX MVP DMA burst exceeds 1024 bytes");
+        dynamicAssert(preparedRemaining != 0, "TX MVP zero-length DMA remainder");
+        dynamicAssert(burstLen != 0, "TX MVP zero-length DMA burst");
+        dynamicAssert(burstLen <= 1024, "TX MVP DMA burst exceeds 1024 bytes");
         dmaQ.enq(TxDmaReadRequest {
             requestId: page.requestId,
             qpn: page.qpn,
@@ -309,8 +366,8 @@ module mkPhysicalDmaBurstSplitter(PhysicalDmaBurstSplitterIfc);
             psnCount: page.psnCount,
             messageLength: page.messageLength,
             dmaSeq: nextDmaSeq,
-            physicalAddr: currentPhysicalAddr,
-            remoteAddr: currentRemoteAddr,
+            physicalAddr: preparedPhysical,
+            remoteAddr: preparedRemote,
             len: burstLen,
             remoteKey: page.remoteKey,
             isFirst: page.isFirst & pack(pageConsumed == 0),
@@ -318,6 +375,7 @@ module mkPhysicalDmaBurstSplitter(PhysicalDmaBurstSplitterIfc);
         });
         pageConsumed <= nextPageConsumed;
         nextDmaSeq <= followingDmaSeq;
+        burstPrepared <= False;
         if (pageFinished == 1) begin
             pageQ.deq;
         end

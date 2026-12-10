@@ -202,16 +202,31 @@ endfunction
 
 function TxPsnCount packetCountForProfile(
     TxLength len, TxPmtuCode pmtu, TxWireProfile profile);
-    Bit#(13) firstLimit = packetPayloadLimitForProfile(profile, pmtu, 1);
-    Bit#(13) contLimit = packetPayloadLimitForProfile(profile, pmtu, 0);
-    if (len == 0 || firstLimit == 0 || contLimit == 0)
+    if (len == 0)
         return 0;
-    else if (len <= zeroExtend(firstLimit))
-        return 1;
-    else begin
-        Bit#(26) remaining = zeroExtend(len - zeroExtend(firstLimit));
-        Bit#(26) divisor = zeroExtend(contLimit);
-        Bit#(26) continuation = (remaining + divisor - 1) / divisor;
+    else if (profile == WIRE_MRC_IPV4_ECMP_NO_ICRC) begin
+        Bit#(25) lastByte = len - 1;
+        case (pmtu)
+            3'd0: return 18'd1 + truncate(lastByte >> 8);
+            3'd1: return 18'd1 + truncate(lastByte >> 9);
+            3'd2: return 18'd1 + truncate(lastByte >> 10);
+            3'd3: return 18'd1 + truncate(lastByte >> 11);
+            3'd4: return 18'd1 + truncate(lastByte >> 12);
+            default: return 0;
+        endcase
+    end else begin
+        // Legacy headers differ by 16 bytes, so the numerator is len+15.
+        // Constant divisors avoid a runtime-selected, wide combinational divide.
+        Bit#(26) numerator = zeroExtend(len) + 26'd15;
+        Bit#(26) continuation = 0;
+        case (pmtu)
+            3'd0: continuation = numerator / 26'd244;
+            3'd1: continuation = numerator / 26'd500;
+            3'd2: continuation = numerator / 26'd1012;
+            3'd3: continuation = numerator / 26'd2036;
+            3'd4: continuation = numerator / 26'd4084;
+            default: continuation = numerator / 26'd8180;
+        endcase
         return 18'd1 + truncate(continuation);
     end
 endfunction

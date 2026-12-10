@@ -1,0 +1,242 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="880" viewBox="0 0 1600 880" role="img" aria-labelledby="figTitle figDesc">
+<title id="figTitle">OpenRDMA M0 TxMvp architecture</title>
+<desc id="figDesc">Doorbell ingress, TxMvp submission pipeline, table and PSN reservation subsystem.</desc>
+<defs>
+<marker id="m-arr" viewBox="0 0 7 7" refX="6.6" refY="3.5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#333333"/></marker>
+<marker id="m-arrb" viewBox="0 0 7 7" refX="6.6" refY="3.5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#2E75B6"/></marker>
+<marker id="m-arrg" viewBox="0 0 7 7" refX="6.6" refY="3.5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#548235"/></marker>
+<marker id="m-arrr" viewBox="0 0 7 7" refX="6.6" refY="3.5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#C00000"/></marker>
+<marker id="m-arrp" viewBox="0 0 7 7" refX="6.6" refY="3.5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#7B5AA6"/></marker>
+<marker id="m-arrS" viewBox="0 0 7 7" refX="0.4" refY="3.5" markerWidth="7" markerHeight="7" orient="auto"><path d="M7,0 L0,3.5 L7,7 z" fill="#333333"/></marker>
+<marker id="m-arrgS" viewBox="0 0 7 7" refX="0.4" refY="3.5" markerWidth="7" markerHeight="7" orient="auto"><path d="M7,0 L0,3.5 L7,7 z" fill="#548235"/></marker>
+<marker id="m-arrpS" viewBox="0 0 7 7" refX="0.4" refY="3.5" markerWidth="7" markerHeight="7" orient="auto"><path d="M7,0 L0,3.5 L7,7 z" fill="#7B5AA6"/></marker>
+<style>
+  text { font-family: 'DejaVu Sans', 'Droid Sans Fallback', Arial, sans-serif;
+         fill: #1a1a1a; }
+  .title   { font-size: 21px; font-weight: 700; fill: #17365D; }
+  .subtitle{ font-size: 11.5px; fill: #444; }
+  .zh      { font-size: 11px; fill: #666; }
+  .panel   { font-size: 15px; font-weight: 700; fill: #1F3864; }
+  .ttl     { font-size: 13px; font-weight: 700; fill: #17365D; }
+  .ttl2    { font-size: 12px; font-weight: 700; fill: #17365D; }
+  .sub     { font-size: 9.5px; fill: #404040; }
+  .body    { font-size: 9px; fill: #333; }
+  .tiny    { font-size: 8px; fill: #555; }
+  .tag     { font-size: 9px; fill: #2E75B6; }
+  .code    { font-size: 8px; fill: #888; font-style: italic; }
+  .leg     { font-size: 10px; fill: #333; }
+  .note    { font-size: 8.8px; fill: #333; }
+  .stage { fill: #DCE9F7; stroke: #4A7EBB; stroke-width: 1.4; }
+  .table { fill: #E2EFDA; stroke: #70AD47; stroke-width: 1.4; }
+  .ctl   { fill: #E7E6E6; stroke: #7F7F7F; stroke-width: 1.4; }
+  .svc   { fill: #E8DEF8; stroke: #9673B8; stroke-width: 1.4; }
+  .warn  { fill: #FBE2E2; stroke: #C00000; stroke-width: 1.4; }
+  .inp   { fill: #F4CCCC; stroke: #C00000; stroke-width: 1.2; }
+  .cell  { fill: #FFFFFF; stroke: #4A7EBB; stroke-width: 0.9; }
+  .noteBox { fill: #FFF2CC; stroke: #BF9000; stroke-width: 1.3; }
+  .flow   { stroke: #333333; stroke-width: 1.4; }
+  .flow-b { stroke: #2E75B6; stroke-width: 1.6; }
+  .flow-g { stroke: #548235; stroke-width: 1.5; stroke-dasharray: 7 5; }
+  .flow-r { stroke: #C00000; stroke-width: 1.4; }
+  .flow-p { stroke: #7B5AA6; stroke-width: 1.3; }
+  .bus    { stroke: #7F7F7F; stroke-width: 1.2; stroke-dasharray: 4 3; }
+  .grp   { fill: none; stroke: #2E75B6; stroke-width: 1.4;
+           stroke-dasharray: 7 5; }
+  .grp-g { fill: none; stroke: #548235; stroke-width: 1.5;
+           stroke-dasharray: 7 5; }
+</style>
+</defs>
+<rect x="0" y="0" width="1600" height="880" fill="#FFFFFF"/>
+<text x="800" y="32" class="title" text-anchor="middle" >OpenRDMA M0 · TxMvp Front End: Doorbell → Physical DMA Request</text>
+<text x="800" y="52" class="subtitle" text-anchor="middle" >GDRP submission decode · table admission · PSN reservation · VA→PA page translation · 1 KiB / 4 KiB-safe DMA bursts</text>
+<text x="800" y="72" class="zh" text-anchor="middle" >门铃写入 → 查表准入与 PSN 预留 → 页级 VA→PA 翻译 → 物理 DMA 突发拆分（消息内严格保序）</text>
+<rect x="24" y="96" width="356" height="712" rx="18" class="grp" style="stroke-width:1.4"/>
+<rect x="404" y="96" width="708" height="712" rx="18" class="grp" style="stroke-width:1.4"/>
+<rect x="1128" y="96" width="448" height="712" rx="18" class="grp-g" style="stroke-width:1.5"/>
+<text x="40" y="124" class="panel" text-anchor="start" >(a) Doorbell Ingress &amp; Decode</text>
+<text x="420" y="124" class="panel" text-anchor="start" >(b) TxMvp Submission Pipeline</text>
+<text x="1144" y="124" class="panel" text-anchor="start" >(c) Table &amp; PSN Subsystem</text>
+<text x="40" y="800" class="code" text-anchor="start" >DoorbellIngress.bsv</text>
+<text x="420" y="800" class="code" text-anchor="start" >TxMvp.bsv</text>
+<text x="1144" y="800" class="code" text-anchor="start" >TxTables.bsv · TxPacketCountPipeline.bsv</text>
+<text x="0" y="0" class="" text-anchor="middle" style="font-size:10px;fill:#7B0000" transform="translate(55,340) rotate(-90)">GDRP write</text>
+<rect x="40" y="190" width="30" height="300" rx="5" class="inp"/>
+<rect x="92" y="178" width="196" height="64" rx="6" class="ctl"/>
+<text x="190" y="200" class="ttl2" text-anchor="middle" >Host / GPU MMIO write</text>
+<text x="190" y="220" class="body" text-anchor="middle" >{barOffset, token,</text>
+<text x="190" y="236" class="body" text-anchor="middle" >storeBytes, byteEnable}</text>
+<path d="M70,210 H92" class="flow-b" fill="none" marker-end="url(#m-arrb)"/>
+<rect x="92" y="274" width="196" height="128" rx="6" class="stage"/>
+<text x="190" y="296" class="ttl2" text-anchor="middle" >32 B doorbell aperture</text>
+<text x="190" y="312" class="tiny" text-anchor="middle" >base 0x1000 (benchmark)</text>
+<rect x="100" y="322" width="88" height="32" rx="3" class="cell"/>
+<text x="144" y="342" class="body" text-anchor="middle" >QP0 +0x00</text>
+<rect x="192" y="322" width="88" height="32" rx="3" class="cell"/>
+<text x="236" y="342" class="body" text-anchor="middle" >QP1 +0x08</text>
+<rect x="100" y="358" width="88" height="32" rx="3" class="cell"/>
+<text x="144" y="378" class="body" text-anchor="middle" >QP2 +0x10</text>
+<rect x="192" y="358" width="88" height="32" rx="3" class="cell"/>
+<text x="236" y="378" class="body" text-anchor="middle" >QP3 +0x18</text>
+<path d="M190,242 V274" class="flow-b" fill="none" marker-end="url(#m-arrb)"/>
+<rect x="92" y="436" width="196" height="142" rx="6" class="stage"/>
+<text x="190" y="458" class="ttl2" text-anchor="middle" >Write validator</text>
+<text x="102" y="482" class="body" text-anchor="start" >• base[2:0] == 0</text>
+<text x="102" y="500" class="body" text-anchor="start" >• storeBytes == 8</text>
+<text x="102" y="518" class="body" text-anchor="start" >• byteEnable == 8'hFF</text>
+<text x="102" y="536" class="body" text-anchor="start" >• offset[2:0] == 0</text>
+<text x="102" y="554" class="body" text-anchor="start" >• 0 ≤ offset − base &lt; 32</text>
+<path d="M190,402 V436" class="flow-b" fill="none" marker-end="url(#m-arrb)"/>
+<rect x="300" y="436" width="64" height="142" rx="6" class="warn"/>
+<text x="332" y="492" class="body" text-anchor="middle" >invalid</text>
+<text x="332" y="510" class="body" text-anchor="middle" >→</text>
+<text x="332" y="528" class="ttl2" text-anchor="middle" >fail-stop</text>
+<text x="332" y="548" class="tiny" text-anchor="middle" >assert</text>
+<path d="M288,507 H300" class="flow-r" fill="none" marker-end="url(#m-arrr)"/>
+<rect x="92" y="606" width="196" height="68" rx="6" class="stage"/>
+<text x="190" y="628" class="ttl2" text-anchor="middle" >QPN extract</text>
+<text x="190" y="646" class="body" text-anchor="middle" >qpn = (offset − base) &gt;&gt; 3</text>
+<text x="190" y="662" class="body" text-anchor="middle" >4 QPs → qpn ∈ [0, 4)</text>
+<path d="M190,578 V606" class="flow-b" fill="none" marker-end="url(#m-arrb)"/>
+<text x="202" y="596" class="tiny" text-anchor="start" >valid</text>
+<rect x="92" y="700" width="196" height="62" rx="6" class="stage"/>
+<text x="190" y="722" class="ttl2" text-anchor="middle" >DecodedGdrpSubmission</text>
+<text x="190" y="740" class="body" text-anchor="middle" >{qpn, token}</text>
+<path d="M190,674 V700" class="flow-b" fill="none" marker-end="url(#m-arrb)"/>
+<text x="92" y="786" class="tiny" text-anchor="start" >token[63:0] is forwarded unchanged; QPN comes from the address.</text>
+<path d="M288,731 H392 V390 H414" class="flow-b" fill="none" marker-end="url(#m-arrb)"/>
+<rect x="452" y="154" width="646" height="58" rx="6" class="svc"/>
+<text x="775" y="176" class="ttl2" text-anchor="middle" >Table Service Fabric</text>
+<text x="775" y="194" class="tiny" text-anchor="middle" >ordered request → response joins · one outstanding per service</text>
+<rect x="460" y="300" width="146" height="182" rx="6" class="stage"/>
+<text x="533" y="326" class="ttl" text-anchor="middle" >1 · Submission</text>
+<text x="533" y="342" class="ttl" text-anchor="middle" >Frontend</text>
+<text x="533" y="362" class="sub" text-anchor="middle" >token decode → slot join</text>
+<text x="470" y="386" class="body" text-anchor="start" >• flags == 0</text>
+<text x="470" y="404" class="body" text-anchor="start" >• opcode: WRITE_RELAXED</text>
+<text x="470" y="422" class="body" text-anchor="start" >• slotId &lt; 16</text>
+<text x="470" y="440" class="body" text-anchor="start" >• len ≤ 16 MiB</text>
+<text x="533" y="468" class="tag" text-anchor="middle" >→ TxWorkRequest</text>
+<rect x="624" y="300" width="146" height="182" rx="6" class="stage"/>
+<text x="697" y="326" class="ttl" text-anchor="middle" >2 · Process</text>
+<text x="697" y="342" class="ttl" text-anchor="middle" >Submission</text>
+<text x="697" y="362" class="sub" text-anchor="middle" >MR admit + QP reserve</text>
+<text x="634" y="386" class="body" text-anchor="start" >• lkey → MR index</text>
+<text x="634" y="404" class="body" text-anchor="start" >• keyPart / local-read</text>
+<text x="634" y="422" class="body" text-anchor="start" >• MR range / VA overflow</text>
+<text x="634" y="440" class="body" text-anchor="start" >• pageShift ∈ {12, 21}</text>
+<text x="697" y="468" class="tag" text-anchor="middle" >→ ParsedTxRequest</text>
+<rect x="788" y="300" width="146" height="182" rx="6" class="stage"/>
+<text x="861" y="326" class="ttl" text-anchor="middle" >3 · Address</text>
+<text x="861" y="342" class="ttl" text-anchor="middle" >Translator</text>
+<text x="861" y="362" class="sub" text-anchor="middle" >VA → PA per page</text>
+<text x="798" y="386" class="body" text-anchor="start" >• pageOffset = VA mod page</text>
+<text x="798" y="404" class="body" text-anchor="start" >• PTE = pgtOffset + VPN</text>
+<text x="798" y="422" class="body" text-anchor="start" >• PGT → physicalPageBase</text>
+<text x="798" y="440" class="body" text-anchor="start" >• frag ≤ page end</text>
+<text x="861" y="468" class="tag" text-anchor="middle" >→ PageFragment</text>
+<rect x="952" y="300" width="146" height="182" rx="6" class="stage"/>
+<text x="1025" y="326" class="ttl" text-anchor="middle" >4 · DMA Burst</text>
+<text x="1025" y="342" class="ttl" text-anchor="middle" >Splitter</text>
+<text x="1025" y="362" class="sub" text-anchor="middle" >≤ 1 KiB, 4 KiB-safe</text>
+<text x="962" y="386" class="body" text-anchor="start" >• limit = 1 KiB</text>
+<text x="962" y="404" class="body" text-anchor="start" >• or 1 KiB − lowOffset</text>
+<text x="962" y="422" class="body" text-anchor="start" >• when addr[11:10] == 3</text>
+<text x="962" y="440" class="body" text-anchor="start" >• dmaSeq / first / last</text>
+<text x="1025" y="468" class="tag" text-anchor="middle" >→ TxDmaReadRequest</text>
+<rect x="414" y="336" width="28" height="108" rx="4" class="inp"/>
+<text x="0" y="0" class="" text-anchor="middle" style="font-size:8.5px;fill:#7B0000" transform="translate(428,390) rotate(-90)">Decoded submission</text>
+<path d="M442,390 H460" class="flow-b" fill="none" marker-end="url(#m-arrb)"/>
+<path d="M606,390 H624" class="flow-b" fill="none" marker-end="url(#m-arrb)"/>
+<path d="M770,390 H788" class="flow-b" fill="none" marker-end="url(#m-arrb)"/>
+<path d="M934,390 H952" class="flow-b" fill="none" marker-end="url(#m-arrb)"/>
+<path d="M533,300 V212" class="flow-p" fill="none" marker-end="url(#m-arrp)" marker-start="url(#m-arrpS)"/>
+<text x="541" y="258" class="tiny" text-anchor="start" >slot</text>
+<path d="M675,300 V212" class="flow-p" fill="none" marker-end="url(#m-arrp)" marker-start="url(#m-arrpS)"/>
+<text x="667" y="258" class="tiny" text-anchor="end" >MR</text>
+<path d="M719,300 V212" class="flow-p" fill="none" marker-end="url(#m-arrp)" marker-start="url(#m-arrpS)"/>
+<text x="727" y="258" class="tiny" text-anchor="start" >QP</text>
+<path d="M861,300 V212" class="flow-p" fill="none" marker-end="url(#m-arrp)" marker-start="url(#m-arrpS)"/>
+<text x="869" y="258" class="tiny" text-anchor="start" >PGT</text>
+<path d="M1025,482 V548" class="flow-b" fill="none" marker-end="url(#m-arrb)"/>
+<rect x="940" y="548" width="170" height="56" rx="6" class="stage"/>
+<text x="1025" y="570" class="ttl2" text-anchor="middle" >TxDmaReadRequest</text>
+<text x="1025" y="588" class="tiny" text-anchor="middle" >≤ 1 KiB · 4 KiB-safe</text>
+<text x="1025" y="602" class="tiny" text-anchor="middle" >physAddr · remoteAddr · PSN</text>
+<path d="M1025,604 V644" class="flow" fill="none" marker-end="url(#m-arr)"/>
+<rect x="930" y="644" width="180" height="70" rx="6" class="ctl"/>
+<text x="1020" y="664" class="ttl2" text-anchor="middle" >M0MessageAdapter</text>
+<text x="1020" y="682" class="tiny" text-anchor="middle" >DmaChunkReq +</text>
+<text x="1020" y="698" class="tiny" text-anchor="middle" >MessageContext → M1/M2</text>
+<text x="424" y="748" class="note" text-anchor="start" >• Output is message-serial: page fragments and DMA bursts stay ordered.</text>
+<text x="424" y="764" class="note" text-anchor="start" >• Structural submit latency ≈ 23 cycles (12 rule fires + 11 pipe hops).</text>
+<text x="424" y="780" class="note" text-anchor="start" >• Steady request supply: 5 cycles per 1 KiB burst (819 Gb/s @ 2 ns model; pre-route).</text>
+<rect x="1146" y="156" width="406" height="58" rx="6" class="ctl"/>
+<text x="1349" y="176" class="ttl2" text-anchor="middle" >Control plane · 4 × untagged ServerP</text>
+<text x="1349" y="194" class="tiny" text-anchor="middle" >single-outstanding arbiter (configPending)</text>
+<path d="M1349,214 V226 M1242,226 H1456 M1242,226 V240 M1456,226 V240" class="bus" fill="none"/>
+<path d="M1349,226 V392" class="bus" fill="none"/>
+<path d="M1349,392 H1338" class="bus" fill="none" marker-end="url(#m-arr)"/>
+<path d="M1349,392 H1360" class="bus" fill="none" marker-end="url(#m-arr)"/>
+<rect x="1146" y="240" width="192" height="88" rx="6" class="table"/>
+<text x="1242" y="262" class="ttl2" text-anchor="middle" >Slot Table · 16 × PayloadSlot</text>
+<text x="1242" y="282" class="body" text-anchor="middle" >valid · allowWR · maxLen</text>
+<text x="1242" y="298" class="body" text-anchor="middle" >lkey · localOff · remoteBase</text>
+<text x="1242" y="314" class="body" text-anchor="middle" >rkey</text>
+<rect x="1360" y="240" width="192" height="88" rx="6" class="table"/>
+<text x="1456" y="262" class="ttl2" text-anchor="middle" >MR Table · 16 × MrEntry</text>
+<text x="1456" y="282" class="body" text-anchor="middle" >keyPart · allowLocalRead</text>
+<text x="1456" y="298" class="body" text-anchor="middle" >baseVa · length · pgtOffset</text>
+<text x="1456" y="314" class="body" text-anchor="middle" >pageShift (12 / 21)</text>
+<rect x="1146" y="348" width="192" height="88" rx="6" class="table"/>
+<text x="1242" y="370" class="ttl2" text-anchor="middle" >QP State · 4 × QpEntry</text>
+<text x="1242" y="390" class="body" text-anchor="middle" >valid · pmtu · initialPsn</text>
+<text x="1242" y="406" class="body" text-anchor="middle" >nextPsn (mutable)</text>
+<text x="1242" y="422" class="body" text-anchor="middle" >reserve → PSN window</text>
+<rect x="1360" y="348" width="192" height="88" rx="6" class="table"/>
+<text x="1456" y="370" class="ttl2" text-anchor="middle" >PGT · 128 × PteEntry</text>
+<text x="1456" y="390" class="body" text-anchor="middle" >valid</text>
+<text x="1456" y="406" class="body" text-anchor="middle" >physicalPageBase</text>
+<text x="1456" y="422" class="body" text-anchor="middle" >page-aligned (4 KiB / 2 MiB)</text>
+<rect x="1146" y="470" width="406" height="150" rx="6" class="table"/>
+<text x="1349" y="492" class="ttl2" text-anchor="middle" >Header-aware packet-count pipeline · 25 stages</text>
+<rect x="1166" y="508" width="38" height="28" rx="3" class="cell"/>
+<text x="1185" y="526" class="tiny" text-anchor="middle" >s1</text>
+<rect x="1210" y="508" width="38" height="28" rx="3" class="cell"/>
+<text x="1229" y="526" class="tiny" text-anchor="middle" >s2</text>
+<rect x="1254" y="508" width="38" height="28" rx="3" class="cell"/>
+<text x="1273" y="526" class="tiny" text-anchor="middle" >s3</text>
+<rect x="1298" y="508" width="38" height="28" rx="3" class="cell"/>
+<text x="1317" y="526" class="tiny" text-anchor="middle" >s4</text>
+<rect x="1342" y="508" width="38" height="28" rx="3" class="cell"/>
+<text x="1361" y="526" class="tiny" text-anchor="middle" >s5</text>
+<rect x="1386" y="508" width="38" height="28" rx="3" class="cell"/>
+<text x="1405" y="526" class="tiny" text-anchor="middle" >s6</text>
+<text x="1442" y="526" class="body" text-anchor="middle" >⋯</text>
+<rect x="1460" y="508" width="38" height="28" rx="3" class="cell"/>
+<text x="1479" y="526" class="tiny" text-anchor="middle" >s25</text>
+<text x="1349" y="552" class="tiny" text-anchor="middle" >divisor d = 61 / 125 / 253 / 509 / 1021  (PMTU code 0–4)</text>
+<text x="1349" y="570" class="body" text-anchor="middle" >count = 1 + floor(((len + 15) &gt;&gt; 2) / d)   (0 if len = 0)</text>
+<text x="1349" y="590" class="tiny" text-anchor="middle" >→ psnCount · startPsn = nextPsn[qpn] · nextPsn += psnCount</text>
+<path d="M1210,436 V470" class="flow" fill="none" marker-end="url(#m-arr)"/>
+<text x="1220" y="458" class="tiny" text-anchor="start" >len, pmtu</text>
+<path d="M1290,470 V436" class="flow" fill="none" marker-end="url(#m-arr)"/>
+<text x="1280" y="458" class="tiny" text-anchor="end" >psnCount</text>
+<rect x="1146" y="638" width="406" height="124" rx="6" class="noteBox"/>
+<text x="1160" y="660" class="ttl2" text-anchor="start" >Reservation &amp; validation semantics</text>
+<text x="1160" y="680" class="note" text-anchor="start" >• Query rules are 1-cycle; each caller holds an ordered pending FIFO.</text>
+<text x="1160" y="697" class="note" text-anchor="start" >• Reserve: startPsn = nextPsn[qpn]; nextPsn += psnCount.</text>
+<text x="1160" y="714" class="note" text-anchor="start" >• QP configuration waits until issued == committed.</text>
+<text x="1160" y="731" class="note" text-anchor="start" >• Slot / MR / PGT config shares one outstanding transaction.</text>
+<text x="1160" y="748" class="note" text-anchor="start" >• Invalid entry / range / overflow → dynamicAssert fail-stop.</text>
+<path d="M1098,185 H1118 V282 H1146" class="flow-g" fill="none" marker-end="url(#m-arrg)" marker-start="url(#m-arrgS)"/>
+<rect x="360" y="838" width="18" height="12" rx="2" class="stage"/>
+<text x="386" y="848" class="leg" text-anchor="start" >Datapath stage</text>
+<rect x="500" y="838" width="18" height="12" rx="2" class="table"/>
+<text x="526" y="848" class="leg" text-anchor="start" >Table / state</text>
+<rect x="630" y="838" width="18" height="12" rx="2" class="svc"/>
+<text x="656" y="848" class="leg" text-anchor="start" >Service join / query</text>
+<rect x="800" y="838" width="18" height="12" rx="2" class="ctl"/>
+<text x="826" y="848" class="leg" text-anchor="start" >Control / downstream</text>
+<rect x="970" y="838" width="18" height="12" rx="2" class="warn"/>
+<text x="996" y="848" class="leg" text-anchor="start" >Fail-stop</text>
+</svg>

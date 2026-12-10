@@ -252,3 +252,7 @@ async def sustained_single_chunk_request_rate_exceeds_400_gbps(dut):
         rate,
     )
     assert rate >= 400.0, f"M0 steady-state rate={rate:.3f} Gb/s"
+    # The simulation clock is 500 MHz; also enforce the 450 MHz cycle budget.
+    rate_at_450 = rate * 450 / 500
+    dut._log.info("M0 cycle-normalized rate at 450 MHz: %.3f Gb/s", rate_at_450)
+    assert rate_at_450 >= 400.0, f"M0 450 MHz rate={rate_at_450:.3f} Gb/s"

@@ -247,18 +247,20 @@ endfunction
 // 16 MiB limit fits its 17-bit count; the wider Phase-A interface uses 18 bits
 // and M0MessageAdapter zero-extends this value.
 function TxPsnCount txPacketCount(TxLength len, Bit#(3) pmtu);
-    Bit#(13) firstLimit = txPmtuBytes(pmtu) - 13'd28;
-    Bit#(13) contLimit = txPmtuBytes(pmtu) - 13'd12;
-    if (len == 0)
-        return 0;
-    else if (len <= zeroExtend(firstLimit))
-        return 1;
-    else begin
-        Bit#(26) remaining = zeroExtend(len - zeroExtend(firstLimit));
-        Bit#(26) divisor = zeroExtend(contLimit);
-        Bit#(26) continuation = (remaining + divisor - 1) / divisor;
-        return 17'd1 + truncate(continuation);
-    end
+    // firstLimit = contLimit - 16, hence ceil((len-firstLimit)/contLimit)
+    // is floor((len+15)/contLimit). Keep the division constants explicit.
+    Bit#(26) numerator = zeroExtend(len) + 26'd15;
+    Bit#(26) continuation = 0;
+    case (pmtu)
+        3'd0: continuation = numerator / 26'd244;
+        3'd1: continuation = numerator / 26'd500;
+        3'd2: continuation = numerator / 26'd1012;
+        3'd3: continuation = numerator / 26'd2036;
+        3'd4: continuation = numerator / 26'd4084;
+        // Preserve the original 13-bit subtraction for unsupported PMTU codes.
+        default: continuation = numerator / 26'd8180;
+    endcase
+    return len == 0 ? 0 : 17'd1 + truncate(continuation);
 endfunction
 
 function Bool txPageShiftIsValid(Bit#(6) pageShift);

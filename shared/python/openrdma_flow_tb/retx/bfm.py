@@ -1,15 +1,23 @@
 """Retx cocotb 测试共用的 method/Pipe 驱动。"""
 from __future__ import annotations
 
-from cocotb.triggers import RisingEdge
+from cocotb.triggers import FallingEdge, RisingEdge
 
 
-async def reset(dut) -> None:
+async def reset(dut, assert_cycles: int = 8, idle_cycles: int = 8) -> None:
+    # Four-state simulators do not initialize unused method enables to zero.
+    for signal in dut:
+        if signal._name.startswith("EN_"):
+            signal.value = 0
+    # Conservative RTL startup window; fitted reset requirements are reported separately.
     dut.RST_N.value = 0
-    await RisingEdge(dut.CLK)
-    await RisingEdge(dut.CLK)
+    for _ in range(assert_cycles):
+        await RisingEdge(dut.CLK)
+    await FallingEdge(dut.CLK)
     dut.RST_N.value = 1
-    await RisingEdge(dut.CLK)
+    for _ in range(idle_cycles):
+        await RisingEdge(dut.CLK)
+    await FallingEdge(dut.CLK)
 
 
 async def call(dut, name: str, value: int = 0) -> None:

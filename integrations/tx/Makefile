@@ -9,6 +9,8 @@ TOP_m0chain := mkTestM0Chain
 TOP_FILE_m0chain := tb/TestM0Chain.bsv
 TOP_m0doorbellchain := mkTestM0DoorbellChain
 TOP_FILE_m0doorbellchain := tb/TestM0DoorbellChain.bsv
+TOP_production := mkTxTop
+TOP_FILE_production := src/TxTop.bsv
 TOP := $(TOP_$(TARGET))
 TOP_FILE := $(TOP_FILE_$(TARGET))
 BSC_PATH := $(abspath tb):$(abspath src):$(M0_DIR)/src:$(M1_DIR)/src:$(M2_DIR)/src:$(M3_DIR)/src:$(SHARED_COMMON_BSV):$(SHARED_TX_BSV):+
@@ -18,7 +20,7 @@ SIM_TARGET := $(TARGET)
 DEFINE_STANDARD_TESTS := 0
 
 ifeq ($(strip $(TOP)),)
-$(error 不支持 TARGET '$(TARGET)'；可用值：integration m0chain m0doorbellchain)
+$(error 不支持 TARGET '$(TARGET)'；可用值：integration m0chain m0doorbellchain production)
 endif
 
 include $(SHARED_MAKE_DIR)/bsv-cocotb.mk
@@ -42,3 +44,11 @@ test-negative: verilog
 		PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
 		$(PYTHON) -m openrdma_flow_tb.sim.expected_fatal \
 			--project-root $(CURDIR) --config $(SIM_CONFIG) --target integration
+
+.PHONY: production-verilog test-production timing-unit-test
+production-verilog:
+	$(MAKE) verilog TARGET=production PYTHON=$(PYTHON) BSC=$(BSC) BSC_FLAGS="$(BSC_FLAGS) -elab -remove-dollar"
+test-production:
+	$(MAKE) run TARGET=production SIM_TARGET=production SUITE=short SIM=$(SIM) PYTHON=$(PYTHON) BSC=$(BSC)
+timing-unit-test:
+	$(PYTHON) -m unittest discover -s tools -p "test_*.py" -v

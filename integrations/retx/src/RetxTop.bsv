@@ -3,6 +3,7 @@ package RetxTop;
 import RetxTypes::*;
 import CommonTypes::*;
 import Connectable::*;
+import FIFOF::*;
 import RetxStateManager::*;
 import RetxReportEngine::*;
 import RetxRetryEngine::*;
@@ -40,8 +41,13 @@ module mkRetxTop(RetxTopIfc);
     RetxReportEngineIfc report <- mkRetxReportEngine;
     RetxRetryEngineIfc retry <- mkRetxRetryEngine;
 
-    mkConnection(state.snapshotHdrOut, report.snapshotIn);
-    mkConnection(state.snapshotEntryOut, report.entryIn);
+    // Registered inter-module boundaries break long valid/ready control paths.
+    FIFOF#(RetxSnapshotHdrHw) snapshotHeaderBridge <- mkFIFOF;
+    FIFOF#(RetxHoleEntry) snapshotEntryBridge <- mkFIFOF;
+    mkConnection(state.snapshotHdrOut, toPipeIn(snapshotHeaderBridge));
+    mkConnection(toPipeOut(snapshotHeaderBridge), report.snapshotIn);
+    mkConnection(state.snapshotEntryOut, toPipeIn(snapshotEntryBridge));
+    mkConnection(toPipeOut(snapshotEntryBridge), report.entryIn);
     mkConnection(retry.admissionReqOut, state.admissionReqIn);
     mkConnection(state.admissionGrantOut, retry.admissionGrantIn);
 

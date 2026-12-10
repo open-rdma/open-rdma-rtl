@@ -1,7 +1,9 @@
 package EvPathManager;
 
 import Assert :: *;
+import ConfigReg :: *;
 import FIFOF :: *;
+import MrcFifos :: *;
 import Vector :: *;
 
 import CommonTypes :: *;
@@ -30,6 +32,12 @@ typedef struct {
     Maybe#(MrcResolvedPath) selected;
     Bit#(1)                usable;
 } MrcPathResolution deriving(Bits, Eq, FShow);
+
+typedef struct {
+    MrcResolvedPath path;
+    Bool good;
+    Bool reachable;
+} CachedEvPath deriving(Bits, Eq, FShow);
 
 interface EvPathManagerIfc;
     interface PipeIn#(MrcEvEntryConfig) entryConfigIn;
@@ -63,16 +71,28 @@ module mkEvPathManager(EvPathManagerIfc);
     // EV_SKIP and EV_ASSUMED_BAD are mutually exclusive, so one deadline holds
     // either the skip expiry or the next probe time according to entry.state.
     Vector#(32, Reg#(Bit#(16))) stateDeadline <- replicateM(mkReg(0));
+    Vector#(32, Reg#(Bool)) deadlineDue <- replicateM(mkConfigReg(False));
+    Vector#(32, Reg#(Bit#(16))) sampledDeadline <- replicateM(mkConfigReg(0));
     Vector#(32, Reg#(Bit#(16))) nextProbeId <- replicateM(mkReg(0));
+    Vector#(32, Reg#(Bit#(16))) incrementedProbeId <- replicateM(mkConfigReg(1));
+    Vector#(32, Reg#(Bit#(16))) lastProbeId <- replicateM(mkReg(0));
     Vector#(32, Reg#(Bool)) probeOutstanding <- replicateM(mkReg(False));
     Vector#(4, Reg#(Bit#(3))) profileCursor <- replicateM(mkReg(0));
+    Vector#(32, Reg#(CachedEvPath)) resolvedEntries <- replicateM(mkConfigReg(unpack(0)));
+    Wire#(Bool) adminChanged <- mkDWire(False);
+    Wire#(Bool) portChanged <- mkDWire(False);
+    Wire#(Bool) pathChanged <- mkDWire(False);
+    Wire#(Bool) entryChanged <- mkDWire(False);
+    Wire#(Bool) feedbackChanged <- mkDWire(False);
+    Wire#(Bool) scanChanged <- mkDWire(False);
+    Reg#(Bool) resolutionDirty <- mkReg(True);
 
-    FIFOF#(MrcEvEntryConfig) entryConfigQ <- mkSizedFIFOF(2);
-    FIFOF#(MrcPathTableEntry) pathConfigQ <- mkSizedFIFOF(2);
-    FIFOF#(MrcEvPolicyConfig) policyConfigQ <- mkSizedFIFOF(2);
-    FIFOF#(MrcPortStatusUpdate) portStatusQ <- mkSizedFIFOF(2);
-    FIFOF#(MrcPathFeedback) feedbackQ <- mkSizedFIFOF(4);
-    FIFOF#(MrcProbeRequest) probeQ <- mkSizedFIFOF(4);
+    FIFOF#(MrcEvEntryConfig) entryConfigQ <- mkMrcFIFOF(2);
+    FIFOF#(MrcPathTableEntry) pathConfigQ <- mkMrcFIFOF(2);
+    FIFOF#(MrcEvPolicyConfig) policyConfigQ <- mkMrcFIFOF(2);
+    FIFOF#(MrcPortStatusUpdate) portStatusQ <- mkMrcFIFOF(2);
+    FIFOF#(MrcPathFeedback) feedbackQ <- mkMrcFIFOF(4);
+    FIFOF#(MrcProbeRequest) probeQ <- mkMrcFIFOF(4);
 
     Reg#(Bit#(4)) adminPortMask <- mkReg(4'hF);
     Reg#(Bit#(4)) localReachable <- mkReg(4'hF);
@@ -103,11 +123,13 @@ module mkEvPathManager(EvPathManagerIfc);
         portStatusQ.deq;
         localReachable <= status.localReachable;
         peerReachable <= status.peerReachable;
+        portChanged <= True;
     endrule
 
     rule applyPathConfig (pathConfigQ.notEmpty);
         let cfg = pathConfigQ.first;
         pathConfigQ.deq;
+        pathChanged <= True;
         dynamicAssert(cfg.pathId[7:5] == 0,
             "M3 path table id must be less than 32");
         paths[cfg.pathId[4:0]] <= MrcPathEntry {
@@ -123,6 +145,7 @@ module mkEvPathManager(EvPathManagerIfc);
     rule applyEntryConfig (entryConfigQ.notEmpty);
         let cfg = entryConfigQ.first;
         entryConfigQ.deq;
+        entryChanged <= True;
         dynamicAssert(cfg.pathId[7:5] == 0,
             "M3 EV path id must be less than 32");
         Bit#(5) flatIndex = { cfg.profileId, cfg.entryIndex };
@@ -148,6 +171,7 @@ module mkEvPathManager(EvPathManagerIfc);
     rule applyFeedback (feedbackQ.notEmpty);
         let feedback = feedbackQ.first;
         feedbackQ.deq;
+        feedbackChanged <= True;
         Bit#(5) flatIndex = { feedback.profileId, feedback.entryIndex };
         for (Integer i = 0; i < 32; i = i + 1) begin
             if (flatIndex == fromInteger(i)) begin
@@ -155,7 +179,7 @@ module mkEvPathManager(EvPathManagerIfc);
                 Bool current = entry.valid == 1 &&
                     entry.generation == feedback.generation;
                 Bool matchingProbe = probeOutstanding[i] &&
-                    nextProbeId[i] - 1 == feedback.probeId;
+                    lastProbeId[i] == feedback.probeId;
                 if (current && entry.adminEnable == 1 &&
                     entry.state != EV_DENIED) begin
                     case (feedback.kind)
@@ -192,6 +216,14 @@ module mkEvPathManager(EvPathManagerIfc);
         end
     endrule
 
+    rule sampleDeadlines;
+        for (Integer i = 0; i < 32; i = i + 1) begin
+            deadlineDue[i] <= timeReached(cycleCounter, stateDeadline[i]);
+            sampledDeadline[i] <= stateDeadline[i];
+            incrementedProbeId[i] <= nextProbeId[i] + 1;
+        end
+    endrule
+
     rule scanEntry;
         Bit#(5) index = scanCursor;
         scanCursor <= scanCursor + 1;
@@ -200,30 +232,25 @@ module mkEvPathManager(EvPathManagerIfc);
                 let entry = entries[i];
                 if (entry.valid == 1 && entry.adminEnable == 1 &&
                         entry.state == EV_SKIP &&
-                        timeReached(cycleCounter, stateDeadline[i])) begin
+                        deadlineDue[i] && sampledDeadline[i] == stateDeadline[i]) begin
                     entry.state = EV_GOOD;
                     entries[i] <= entry;
+                    scanChanged <= True;
                 end else if (entry.valid == 1 && entry.adminEnable == 1 &&
                         entry.state == EV_ASSUMED_BAD && probeQ.notFull &&
-                        timeReached(cycleCounter, stateDeadline[i]) &&
-                        (!(paths[entry.pathId[4:0]].valid == 1) ||
-                         paths[entry.pathId[4:0]].adminEnable == 1) &&
-                        (adminPortMask & localReachable & peerReachable)
-                            [paths[entry.pathId[4:0]].valid == 1
-                                ? paths[entry.pathId[4:0]].localPort
-                                : entry.channel] == 1) begin
+                        deadlineDue[i] && sampledDeadline[i] == stateDeadline[i] &&
+                        resolvedEntries[i].reachable && !resolutionDirty) begin
                     Bit#(16) probeId = nextProbeId[i];
                     probeQ.enq(MrcProbeRequest {
                         profileId: truncate(index >> 3),
                         entryIndex: truncate(index),
                         generation: entry.generation,
                         entropy: entry.entropy,
-                        channel: paths[entry.pathId[4:0]].valid == 1
-                            ? paths[entry.pathId[4:0]].channel
-                            : entry.channel,
+                        channel: resolvedEntries[i].path.channel,
                         probeId: probeId
                     });
-                    nextProbeId[i] <= probeId + 1;
+                    nextProbeId[i] <= incrementedProbeId[i];
+                    lastProbeId[i] <= probeId;
                     stateDeadline[i] <= cycleCounter + probeIntervalCycles;
                     probeOutstanding[i] <= True;
                 end
@@ -231,57 +258,79 @@ module mkEvPathManager(EvPathManagerIfc);
         end
     endrule
 
+    // Resolve the 32 fixed EV slots once, ahead of packet arbitration. A table
+    // update blocks admission through the following cache-refresh cycle.
+    rule trackResolutionChanges;
+        resolutionDirty <= adminChanged || portChanged || pathChanged ||
+            entryChanged || feedbackChanged || scanChanged;
+    endrule
+
+    // Cache reads precede table writes; dirty tracking follows those writes.
+    // Keeping them separate avoids a rule-order cycle that starves refresh.
+    rule refreshResolvedEntries;
+        Bit#(4) portMask = adminPortMask & localReachable & peerReachable;
+        for (Integer i = 0; i < 32; i = i + 1) begin
+            let entry = entries[i];
+            let path = paths[entry.pathId[4:0]];
+            Bool present = path.valid == 1;
+            Bit#(2) channel = present ? path.channel : entry.channel;
+            Bit#(2) localPort = present ? path.localPort : entry.channel;
+            resolvedEntries[i] <= CachedEvPath {
+                path: MrcResolvedPath {
+                    profileId: fromInteger(i / 8),
+                    entryIndex: fromInteger(i % 8),
+                    generation: entry.generation,
+                    entropy: entry.entropy,
+                    channel: channel,
+                    pathId: entry.pathId,
+                    outerDstIp: present ? path.outerDstIp : 0,
+                    localPort: localPort,
+                    pathValid: pack(present && path.adminEnable == 1)
+                },
+                good: entry.valid == 1 && entry.adminEnable == 1 &&
+                    entry.state == EV_GOOD &&
+                    (!present || path.adminEnable == 1) && portMask[localPort] == 1,
+                reachable: (!present || path.adminEnable == 1) && portMask[localPort] == 1
+            };
+        end
+    endrule
+
     function MrcPathResolution findPath(
         TxEvProfileId profileId,
         Bit#(4) availableChannels,
         Bit#(4) allowedChannels);
-        Bit#(4) pathPortMask = adminPortMask & localReachable & peerReachable;
-        Bit#(4) effectiveAvailable = availableChannels & pathPortMask;
-        Bit#(4) effectiveAllowed = allowedChannels & pathPortMask;
-        Bit#(3) cursor = 0;
-        case (profileId)
-            0: cursor = profileCursor[0];
-            1: cursor = profileCursor[1];
-            2: cursor = profileCursor[2];
-            default: cursor = profileCursor[3];
-        endcase
-        Maybe#(MrcResolvedPath) selected = tagged Invalid;
-        Bool usable = False;
-        for (Integer offset = 0; offset < 8; offset = offset + 1) begin
-            Bit#(3) entryIndex = cursor + fromInteger(offset);
-            Bit#(5) flatIndex = { profileId, entryIndex };
-            let entry = entries[flatIndex];
-            let path = paths[entry.pathId[4:0]];
-            Bool pathPresent = path.valid == 1;
-            Bool pathUsable = !pathPresent || path.adminEnable == 1;
-            Bit#(2) resolvedChannel = pathPresent
-                ? path.channel : entry.channel;
-            Bit#(2) resolvedLocalPort = pathPresent
-                ? path.localPort : entry.channel;
-            Bool portUsable = pathPortMask[resolvedLocalPort] == 1;
-            Bool good = entry.valid == 1 && entry.adminEnable == 1 &&
-                entry.state == EV_GOOD && pathUsable && portUsable;
-            if (good && effectiveAllowed[resolvedChannel] == 1)
-                usable = True;
-            if (!isValid(selected) && good &&
-                    effectiveAvailable[resolvedChannel] == 1) begin
-                selected = tagged Valid MrcResolvedPath {
-                    profileId: profileId,
-                    entryIndex: entryIndex,
-                    generation: entry.generation,
-                    entropy: entry.entropy,
-                    channel: resolvedChannel,
-                    pathId: entry.pathId,
-                    outerDstIp: pathPresent ? path.outerDstIp : 0,
-                    localPort: resolvedLocalPort,
-                    pathValid: pack(pathPresent && path.adminEnable == 1)
-                };
+        Vector#(4, MrcPathResolution) profiles = newVector;
+        Bit#(4) portMask = adminPortMask & localReachable & peerReachable;
+        for (Integer profile = 0; profile < 4; profile = profile + 1) begin
+            Bit#(8) available = 0;
+            Bit#(8) allowed = 0;
+            for (Integer slot = 0; slot < 8; slot = slot + 1) begin
+                let cached = resolvedEntries[profile * 8 + slot];
+                Bit#(2) channel = cached.path.channel;
+                available[slot] = pack(cached.good &&
+                    (availableChannels & portMask)[channel] == 1);
+                allowed[slot] = pack(cached.good &&
+                    (allowedChannels & portMask)[channel] == 1);
             end
+            Bit#(8) afterCursor = 0;
+            for (Integer slot = 0; slot < 8; slot = slot + 1)
+                afterCursor[slot] = available[slot] &
+                    pack(fromInteger(slot) >= profileCursor[profile]);
+            Bit#(8) candidates = afterCursor != 0 ? afterCursor : available;
+            Bit#(SizeOf#(MrcResolvedPath)) selectedBits = 0;
+            // One-hot parallel data selection, not eight dependent wide muxes.
+            for (Integer slot = 0; slot < 8; slot = slot + 1) begin
+                Bit#(8) lowerMask = fromInteger((2 ** slot) - 1);
+                Bool chosen = candidates[slot] == 1 && (candidates & lowerMask) == 0;
+                selectedBits = selectedBits |
+                    (chosen ? pack(resolvedEntries[profile * 8 + slot].path) : 0);
+            end
+            profiles[profile] = MrcPathResolution {
+                selected: available != 0 ? tagged Valid unpack(selectedBits) : tagged Invalid,
+                usable: pack(allowed != 0)
+            };
         end
-        return MrcPathResolution {
-            selected: selected,
-            usable: pack(usable)
-        };
+        return profiles[profileId];
     endfunction
 
     method MrcPathResolution resolve(
@@ -303,12 +352,13 @@ module mkEvPathManager(EvPathManagerIfc);
 
     method Action setAdminPortMask(Bit#(4) mask);
         adminPortMask <= mask;
+        adminChanged <= True;
     endmethod
 
     method Bit#(1) updatePending = pack(
         entryConfigQ.notEmpty || pathConfigQ.notEmpty ||
         policyConfigQ.notEmpty || portStatusQ.notEmpty ||
-        feedbackQ.notEmpty);
+        feedbackQ.notEmpty || resolutionDirty);
 
     interface entryConfigIn = toPipeIn(entryConfigQ);
     interface pathConfigIn = toPipeIn(pathConfigQ);

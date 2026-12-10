@@ -2,6 +2,8 @@ package RetxStateManager;
 
 import Vector::*;
 import FIFOF::*;
+import Assert::*;
+import DReg::*;
 import RetxTypes::*;
 import CommonTypes::*;
 
@@ -75,6 +77,28 @@ typedef struct {
     Bit#(16) ooo;
 } Qp deriving(Bits, Eq, FShow);
 
+function Vector#(64, Rec) withRecordValidity(Vector#(64, Rec) data, Bit#(64) validMask);
+    Vector#(64, Rec) entries = data;
+    for (Integer k = 0; k < 64; k = k + 1) begin
+        Rec r = data[k];
+        r.valid = validMask[k] == 1;
+        entries[k] = r;
+    end
+    return entries;
+endfunction
+
+function Vector#(64, Jnl) withJournalValidity(Vector#(64, Jnl) data,
+                                             Vector#(64, Bit#(3)) states, Bit#(64) validMask);
+    Vector#(64, Jnl) entries = data;
+    for (Integer k = 0; k < 64; k = k + 1) begin
+        Jnl j = data[k];
+        j.valid = validMask[k] == 1;
+        j.state = states[k];
+        entries[k] = j;
+    end
+    return entries;
+endfunction
+
 interface RetxStateManagerIfc;
     method Action configureQp(RetxQpConfigHw cfg);
     method Action configureQpAt(Bit#(2) idx, RetxQpConfigHw cfg);
@@ -104,9 +128,13 @@ function Bool psnInWindow(Bit#(24) ackPsn, Bit#(24) psn);
 endfunction
 
 function Maybe#(Bit#(6)) firstSetBit(Bit#(64) m, Integer i);
-    if (i >= 64) return tagged Invalid;
-    else if (m[i] == 1) return tagged Valid fromInteger(i);
-    else return firstSetBit(m, i + 1);
+    Vector#(64, Maybe#(Bit#(6))) hits = newVector;
+    for (Integer k = 0; k < 64; k = k + 1)
+        hits[k] = k >= i && m[k] == 1 ? tagged Valid fromInteger(k) : tagged Invalid;
+    for (Integer stride = 1; stride < 64; stride = stride * 2)
+        for (Integer k = 0; k < 64; k = k + 2 * stride)
+            hits[k] = isValid(hits[k]) ? hits[k] : hits[k + stride];
+    return hits[0];
 endfunction
 
 function Vector#(4, Qp) disableQp(Vector#(4, Qp) qs, Bit#(24) qpn, Integer i);
@@ -117,18 +145,6 @@ function Vector#(4, Qp) disableQp(Vector#(4, Qp) qs, Bit#(24) qpn, Integer i);
         if (q.qpn == qpn) nq.enabled = False;
         return disableQp(update(qs, fromInteger(i), nq), qpn, i + 1);
     end
-endfunction
-
-function Maybe#(Bit#(6)) firstFreeRec(Vector#(64, Rec) v, Integer i);
-    if (i >= 64) return tagged Invalid;
-    else if (!v[i].valid) return tagged Valid fromInteger(i);
-    else return firstFreeRec(v, i + 1);
-endfunction
-
-function Maybe#(Bit#(6)) firstFreeJnl(Vector#(64, Jnl) v, Integer i);
-    if (i >= 64) return tagged Invalid;
-    else if (!v[i].valid) return tagged Valid fromInteger(i);
-    else return firstFreeJnl(v, i + 1);
 endfunction
 
 function Maybe#(Bit#(2)) findQp(Vector#(4, Qp) qps, Bit#(24) qpn, Integer i);
@@ -191,28 +207,20 @@ function Vector#(64, Rec) completeRecords(Vector#(64, Rec) rs, Bit#(24) qpn,
     end
 endfunction
 
-function Maybe#(Bit#(6)) findJnlByPsn(Vector#(64, Jnl) v, Bit#(24) qpn,
-                                     Bit#(16) epoch, Bit#(24) psn, Integer i);
-    if (i >= 64) return tagged Invalid;
-    else if (v[i].valid && v[i].qpn == qpn && v[i].epoch == epoch && v[i].psn == psn)
-        return tagged Valid fromInteger(i);
-    else return findJnlByPsn(v, qpn, epoch, psn, i + 1);
+function Bit#(64) journalHits(Vector#(64, Jnl) v, Bit#(24) qpn,
+                              Bit#(16) epoch, Bit#(24) psn);
+    Bit#(64) hitMask = 0;
+    for (Integer k = 0; k < 64; k = k + 1)
+        hitMask[k] = pack(v[k].valid && v[k].qpn == qpn
+                         && v[k].epoch == epoch && v[k].psn == psn);
+    return hitMask;
 endfunction
 
-function Maybe#(Bit#(6)) findRecByHandle(Vector#(64, Rec) v, Bit#(32) handle, Integer i);
-    if (i >= 64) return tagged Invalid;
-    else if (v[i].valid && v[i].handle == handle) return tagged Valid fromInteger(i);
-    else return findRecByHandle(v, handle, i + 1);
-endfunction
-
-function Vector#(64, Jnl) markSent(Vector#(64, Jnl) v, Maybe#(Bit#(6)) m);
-    if (!isValid(m)) return v;
-    else begin
-        Bit#(6) idx = fromMaybe(0, m);
-        Jnl j = v[idx];
-        j.state = 2;
-        return update(v, idx, j);
-    end
+function Vector#(64, Bit#(3)) markSentStates(Vector#(64, Bit#(3)) v, Maybe#(Bit#(6)) m);
+    Vector#(64, Bit#(3)) nv = v;
+    for (Integer k = 0; k < 64; k = k + 1)
+        if (isValid(m) && fromMaybe(0, m) == fromInteger(k)) nv[k] = 2;
+    return nv;
 endfunction
 
 function Qp applyFeedbackQp(Qp q, RetxFeedbackEventHw fb);
@@ -255,6 +263,22 @@ function Jnl fillFromRec(Jnl j, Rec r);
     return n;
 endfunction
 
+function Jnl reservedJournal(RetxPacketReserveHw req, Rec record, Bit#(6) slot);
+    Jnl j = Jnl { valid: True, state: 1, qpn: req.qpn,
+        destQpn: 0, epoch: req.qpEpoch, psn: req.psn, handle: req.recordHandle,
+        pidx: req.packetIndex, replay: {26'd1, slot}, msgOff: 0, plen: 0,
+        msgLen: 0, addr: 0, key: 0, opcode: 0, pmtu: 0, slot: 0,
+        wp: 0, ep: 0, msn: 0, msnValid: 0, first: 0, last: 0,
+        reqId: req.requestId, pcount: req.packetCount };
+    j = fillFromRec(j, record);
+    j.msgOff = req.messageOffset;
+    j.plen = req.payloadLength;
+    j.opcode = req.opcode;
+    j.first = req.first;
+    j.last = req.last;
+    return j;
+endfunction
+
 function Bit#(128) bitmapFor(Vector#(64, Jnl) js, Bit#(24) ackPsn, Bit#(24) sackBase,
                              Bit#(16) validBits, Integer i);
     if (i >= 64) return 0;
@@ -269,33 +293,132 @@ endfunction
 
 function Bit#(16) countState(Vector#(64, Jnl) js, Bit#(24) qpn, Bit#(16) epoch,
                              Bit#(3) st, Integer i);
-    if (i >= 64) return 0;
-    else begin
-        Bit#(16) c = (js[i].valid && js[i].qpn == qpn && js[i].epoch == epoch
-                      && js[i].state == st) ? 1 : 0;
-        return c + countState(js, qpn, epoch, st, i + 1);
-    end
+    Vector#(64, Bit#(7)) counts = newVector;
+    for (Integer k = 0; k < 64; k = k + 1)
+        counts[k] = (k >= i && js[k].valid && js[k].qpn == qpn
+                      && js[k].epoch == epoch && js[k].state == st) ? 1 : 0;
+    // Six reduction levels instead of a serial chain of 64 wide additions.
+    for (Integer stride = 1; stride < 64; stride = stride * 2)
+        for (Integer k = 0; k < 64; k = k + 2 * stride)
+            counts[k] = counts[k] + counts[k + stride];
+    return zeroExtend(counts[0]);
 endfunction
 
-(* synthesize *)
-module mkRetxStateManager(RetxStateManagerIfc);
-    Reg#(Vector#(4, Qp)) qps <- mkReg(unpack(0));
-    Reg#(Vector#(64, Rec)) recs <- mkReg(unpack(0));
-    Reg#(Vector#(64, Jnl)) jnls <- mkReg(unpack(0));
-    Reg#(Vector#(64, Bit#(26))) recGen <- mkReg(unpack(0));
-    Reg#(Vector#(64, Bit#(26))) replayGen <- mkReg(unpack(0));
-    Reg#(Bit#(64)) pendingRelease <- mkReg(0);
+// Three-entry control FIFO implemented with registers, not inferred RAM.
+module mkRetxSmallQueue3(FIFOF#(t)) provisos(Bits#(t, width));
+    Vector#(3, Reg#(t)) data <- replicateM(mkRegU);
+    Reg#(Bit#(2)) readPtr <- mkReg(0);
+    Reg#(Bit#(2)) writePtr <- mkReg(0);
+    Reg#(Bit#(2)) count <- mkReg(0);
 
-    FIFOF#(RetxWqeRegisterHw) wqeQ <- mkSizedFIFOF(4);
+    method Action enq(t value) if (count < 3);
+        data[writePtr] <= value;
+        writePtr <= writePtr == 2 ? 0 : writePtr + 1;
+        count <= count + 1;
+    endmethod
+    method Action deq if (count != 0);
+        readPtr <= readPtr == 2 ? 0 : readPtr + 1;
+        count <= count - 1;
+    endmethod
+    method t first if (count != 0);
+        return data[readPtr];
+    endmethod
+    method Bool notEmpty = count != 0;
+    method Bool notFull = count < 3;
+    method Action clear;
+        readPtr <= 0;
+        writePtr <= 0;
+        count <= 0;
+    endmethod
+endmodule
+
+// Keep the total depth; mutually exclusive head fill/drain avoids a scheduling loop.
+module mkRetxIngressQueue#(Integer depth)(FIFOF#(t)) provisos(Bits#(t, width));
+    FIFOF#(t) backlog <- (depth == 4 ? mkRetxSmallQueue3 : mkSizedFIFOF(depth - 1));
+    Reg#(t) headData <- mkRegU;
+    Reg#(Bool) headValid <- mkReg(False);
+
+    rule prefetch (backlog.notEmpty && !headValid);
+        headData <= backlog.first;
+        backlog.deq;
+        headValid <= True;
+    endrule
+
+    method Action enq(t value) = backlog.enq(value);
+    method Action deq if (headValid);
+        headValid <= False;
+    endmethod
+    method t first if (headValid);
+        return headData;
+    endmethod
+    method Bool notEmpty = headValid;
+    method Bool notFull = backlog.notFull;
+    method Action clear;
+        backlog.clear;
+        headValid <= False;
+    endmethod
+endmodule
+
+(* synthesize, mutually_exclusive = "doReserve, doFeedback",
+   descending_urgency = "emitSnapshotHeader, holdSnapshotEmit, activateSnapshot, holdSnapshotActivate" *)
+module mkRetxStateManager(RetxStateManagerIfc);
+    // Each writer touches only its fields; sent/ACK never clock static QP keys.
+    Vector#(4, Reg#(Bit#(40))) qpsKeys <- replicateM(mkReg(0));
+    Vector#(4, Reg#(Bool)) qpsEnabled <- replicateM(mkReg(False));
+    Vector#(4, Reg#(Bit#(24))) qpsAck <- replicateM(mkReg(0));
+    Vector#(4, Reg#(Bit#(24))) qpsMax <- replicateM(mkReg(0));
+    Vector#(4, Reg#(Bit#(32))) qpsGeneration <- replicateM(mkReg(0));
+    Vector#(4, Reg#(Bit#(32))) qpsNak <- replicateM(mkReg(0));
+    Vector#(4, Reg#(Bit#(16))) qpsOoo <- replicateM(mkReg(0));
+    Vector#(4, Qp) qps = newVector;
+    for (Integer i = 0; i < 4; i = i + 1) begin
+        Bit#(40) key = qpsKeys[i];
+        Bit#(32) nak = qpsNak[i];
+        qps[i] = Qp { enabled: qpsEnabled[i], qpn: key[39:16], epoch: key[15:0],
+                      ackPsn: qpsAck[i], maxPsn: qpsMax[i], sbGen: qpsGeneration[i],
+                      nakValid: nak[31], nakCode: nak[30:24], nakPsn: nak[23:0], ooo: qpsOoo[i] };
+    end
+    Reg#(Vector#(64, Rec)) recordStorage <- mkRegU;
+    Vector#(64, Reg#(Jnl)) journalRows <- replicateM(mkRegU);
+    let journalStorage = readVReg(journalRows);
+    Reg#(Jnl) journalWriteData <- mkRegU;
+    Reg#(Bit#(64)) journalWriteMask <- mkDReg(0);
+
+    rule commitJournalMetadata;
+        for (Integer i = 0; i < 64; i = i + 1)
+            if (journalWriteMask[i] == 1) journalRows[i] <= journalWriteData;
+    endrule
+    // Only reserve writes wide metadata; sent/ACK mutate this narrow state plane.
+    Reg#(Vector#(64, Bit#(3))) journalStates <- mkRegU;
+    // Validity has local per-slot bits; counters only allocate and detect exhaustion.
+    Reg#(Bit#(7)) recordsAllocated <- mkReg(0);
+    Reg#(Bit#(7)) journalsAllocated <- mkReg(0);
+    Reg#(Bit#(64)) recordValidMask <- mkReg(0);
+    Reg#(Bit#(64)) journalValidMask <- mkReg(0);
+    let recs = withRecordValidity(recordStorage, recordValidMask);
+    let jnls = withJournalValidity(journalStorage, journalStates, journalValidMask);
+    Reg#(Bit#(64)) pendingRelease <- mkReg(0);
+    Reg#(RetxFeedbackEventHw) feedbackFront <- mkRegU;
+    Reg#(Bool) feedbackFrontValid <- mkReg(False);
+    Reg#(RetxFeedbackEventHw) feedbackEvent <- mkRegU;
+    Reg#(Vector#(64, Bit#(24))) feedbackOffsets <- mkRegU;
+    Reg#(Bit#(64)) feedbackMatches <- mkRegU;
+    Reg#(Bit#(64)) feedbackCumulative <- mkRegU;
+    Reg#(Bit#(64)) feedbackSacked <- mkRegU;
+    Reg#(Bit#(3)) feedbackPhase <- mkReg(0);
+    Reg#(RetxFeedbackEventHw) completionEvent <- mkRegU;
+    Reg#(Bool) completionPending <- mkReg(False);
+
+    FIFOF#(RetxWqeRegisterHw) wqeQ <- mkRetxIngressQueue(4);
     FIFOF#(RetxWqeRegisterRespHw) wqeRespQ <- mkSizedFIFOF(4);
-    FIFOF#(RetxPacketReserveHw) resQ <- mkSizedFIFOF(4);
+    FIFOF#(RetxPacketReserveHw) resQ <- mkRetxIngressQueue(4);
     FIFOF#(RetxPacketGrantHw) grantQ <- mkSizedFIFOF(4);
-    FIFOF#(RetxSentEventHw) sentQ <- mkSizedFIFOF(8);
+    FIFOF#(RetxSentEventHw) sentQ <- mkRetxIngressQueue(8);
     FIFOF#(RetxFeedbackEventHw) fbQ <- mkSizedFIFOF(8);
-    FIFOF#(RetxSnapshotReqHw) snapReqQ <- mkSizedFIFOF(4);
+    FIFOF#(RetxSnapshotReqHw) snapReqQ <- mkRetxIngressQueue(4);
     FIFOF#(RetxSnapshotHdrHw) snapHdrQ <- mkSizedFIFOF(4);
     FIFOF#(RetxHoleEntry) snapEntryQ <- mkSizedFIFOF(16);
-    FIFOF#(RetxAdmissionReqHw) admQ <- mkSizedFIFOF(4);
+    FIFOF#(RetxAdmissionReqHw) admQ <- mkRetxIngressQueue(4);
     FIFOF#(RetxAdmissionGrantHw) admGrantQ <- mkSizedFIFOF(4);
     FIFOF#(RetxRecordTerminateHw) relQ <- mkSizedFIFOF(64);
 
@@ -304,126 +427,438 @@ module mkRetxStateManager(RetxStateManagerIfc);
     Reg#(Bit#(24)) scanQpn <- mkReg(0);
     Reg#(Bit#(16)) scanEpoch <- mkReg(0);
     Reg#(Bit#(18)) emitted <- mkReg(0);
+    Reg#(Bit#(3)) snapshotPhase <- mkDReg(0);
+    Reg#(RetxSnapshotReqHw) snapshotRequest <- mkRegU;
+    Reg#(Bool) snapshotPending <- mkReg(False);
+    Reg#(Bool) snapshotQpFound <- mkRegU;
+    Reg#(Maybe#(Bit#(2))) snapshotQpMatch <- mkRegU;
+    Reg#(Qp) snapshotQp <- mkRegU;
+    Reg#(Bit#(16)) snapshotSpan <- mkReg(0);
+    Reg#(Bit#(16)) snapshotValidBits <- mkReg(0);
+    Reg#(Bit#(64)) snapshotHoleMask <- mkReg(0);
+    Reg#(Vector#(64, Bit#(5))) snapshotSackFacts <- mkRegU;
+    Reg#(Vector#(8, Bit#(4))) snapshotHoleCounts <- mkRegU;
+    Reg#(Vector#(8, Bit#(16))) snapshotSackMaps <- mkRegU;
+    Reg#(Vector#(8, Jnl)) scanBanks <- mkRegU;
+    Reg#(Jnl) scanJournal <- mkRegU;
+    Reg#(Bool) scanJournalValid <- mkRegU;
+    Reg#(Bit#(2)) scanPhase <- mkReg(0);
 
-    rule emitRelease (pendingRelease != 0 && relQ.notFull);
-        let m = firstSetBit(pendingRelease, 0);
-        Bit#(6) idx = fromMaybe(0, m);
-        let j = jnls[idx];
-        relQ.enq(RetxRecordTerminateHw { qpn: j.qpn, qpEpoch: j.epoch,
-                                          psn: j.psn, recordHandle: j.handle });
-        pendingRelease <= pendingRelease & ~(1 << idx);
+    Reg#(Bit#(6)) releaseIndex <- mkRegU;
+    Reg#(Vector#(8, RetxRecordTerminateHw)) releaseBanks <- mkRegU;
+    Reg#(RetxRecordTerminateHw) releaseRecord <- mkRegU;
+    Reg#(Bit#(2)) releasePhase <- mkReg(0);
+
+    rule chooseRelease (pendingRelease != 0 && releasePhase == 0);
+        releaseIndex <= fromMaybe(0, firstSetBit(pendingRelease, 0));
+        releasePhase <= 1;
     endrule
 
-    rule doWqeRegister (wqeQ.notEmpty && wqeRespQ.notFull);
+    rule readReleaseBanks (releasePhase == 1);
+        Vector#(8, RetxRecordTerminateHw) rows = newVector;
+        for (Integer bank = 0; bank < 8; bank = bank + 1) begin
+            Bit#(3) b = fromInteger(bank);
+            let j = jnls[{b, releaseIndex[2:0]}];
+            rows[bank] = RetxRecordTerminateHw { qpn: j.qpn, qpEpoch: j.epoch,
+                                               psn: j.psn, recordHandle: j.handle };
+        end
+        releaseBanks <= rows;
+        pendingRelease <= pendingRelease & ~(64'h1 << releaseIndex);
+        releasePhase <= 2;
+    endrule
+
+    rule selectReleaseRow (releasePhase == 2);
+        releaseRecord <= releaseBanks[releaseIndex[5:3]];
+        releasePhase <= 3;
+    endrule
+
+    rule emitRelease (releasePhase == 3 && relQ.notFull);
+        relQ.enq(releaseRecord);
+        releasePhase <= 0;
+    endrule
+
+    Reg#(RetxWqeRegisterRespHw) wqeResponse <- mkRegU;
+    Reg#(Bool) wqeResponsePending <- mkReg(False);
+
+    rule doWqeRegister (wqeQ.notEmpty && !wqeResponsePending && wqeRespQ.notFull
+                        && recordsAllocated < 64);
         let req = wqeQ.first;
-        Maybe#(Bit#(6)) m = firstFreeRec(recs, 0);
-        if (isValid(m)) begin
-            Bit#(6) idx = fromMaybe(0, m);
-            Bit#(32) handle = {recGen[idx], idx};
-            Rec r = Rec { valid: True, handle: handle, qpn: req.qpn,
-                destQpn: req.destQpn, epoch: req.qpEpoch,
-                requestId: req.requestId, psnBase: req.psnBase,
-                psnCount: req.psnCount, packetCount: req.packetCount,
-                remaining: req.packetCount, pmtu: req.pmtu,
-                messageLen: req.messageLength, addr: req.remoteAddr,
-                key: req.remoteKey, opcode: req.opcode, slotId: req.slotId,
-                wp: req.wireProfile, ep: req.evProfile, mrcMsn: req.mrcMsn,
-                msnValid: req.msnValid, state: 1 };
-            recs <= update(recs, idx, r);
-            recGen <= update(recGen, idx, recGen[idx] + 1);
-            wqeRespQ.enq(RetxWqeRegisterRespHw { ok: 1, recordHandle: handle });
-            wqeQ.deq;
-        end
+        Bit#(6) idx = truncate(recordsAllocated);
+        Bit#(32) handle = zeroExtend(idx);
+        Rec r = Rec { valid: True, handle: handle, qpn: req.qpn,
+            destQpn: req.destQpn, epoch: req.qpEpoch,
+            requestId: req.requestId, psnBase: req.psnBase,
+            psnCount: req.psnCount, packetCount: req.packetCount,
+            remaining: req.packetCount, pmtu: req.pmtu,
+            messageLen: req.messageLength, addr: req.remoteAddr,
+            key: req.remoteKey, opcode: req.opcode, slotId: req.slotId,
+            wp: req.wireProfile, ep: req.evProfile, mrcMsn: req.mrcMsn,
+            msnValid: req.msnValid, state: 1 };
+        recordStorage <= update(recs, idx, r);
+        recordsAllocated <= recordsAllocated + 1;
+        recordValidMask <= recordValidMask | (64'h1 << idx);
+        wqeResponse <= RetxWqeRegisterRespHw { ok: 1, recordHandle: handle };
+        wqeResponsePending <= True;
+        wqeQ.deq;
     endrule
 
-    rule doReserve (resQ.notEmpty && grantQ.notFull && !scanning);
-        let req = resQ.first;
-        Maybe#(Bit#(2)) qm = findQp(qps, req.qpn, 0);
-        Bool ok = isValid(qm) && qps[fromMaybe(0, qm)].enabled
-            && qps[fromMaybe(0, qm)].epoch == req.qpEpoch
-            && psnInWindow(qps[fromMaybe(0, qm)].ackPsn, req.psn);
-        Maybe#(Bit#(6)) rm = findRecByHandle(recs, req.recordHandle, 0);
-        Bool recOk = isValid(rm) && recs[fromMaybe(0, rm)].qpn == req.qpn
-            && recs[fromMaybe(0, rm)].epoch == req.qpEpoch;
-        Maybe#(Bit#(6)) jm = firstFreeJnl(jnls, 0);
-        if (ok && recOk && isValid(jm)) begin
-            Bit#(6) idx = fromMaybe(0, jm);
-            Bit#(32) replay = {replayGen[idx] + 1, idx};
-            Jnl j = Jnl { valid: True, state: 1, qpn: req.qpn,
-                destQpn: 0, epoch: req.qpEpoch, psn: req.psn, handle: req.recordHandle,
-                pidx: req.packetIndex, replay: replay, msgOff: 0, plen: 0,
-                msgLen: 0, addr: 0, key: 0, opcode: 0, pmtu: 0, slot: 0,
-                wp: 0, ep: 0, msn: 0, msnValid: 0, first: 0, last: 0,
-                reqId: req.requestId, pcount: req.packetCount };
-            j = fillFromRec(j, recs[fromMaybe(0, rm)]);
-            j.msgOff = req.messageOffset;
-            j.plen = req.payloadLength;
-            j.opcode = req.opcode;
-            j.first = req.first;
-            j.last = req.last;
-            jnls <= update(jnls, idx, j);
-            replayGen <= update(replayGen, idx, replayGen[idx] + 1);
-            grantQ.enq(RetxPacketGrantHw { ok: 1, reason: 0, replayHandle: replay });
-            resQ.deq;
-        end
-        else if (!ok) begin
-            grantQ.enq(RetxPacketGrantHw { ok: 0, reason: 3, replayHandle: 0 });
-            resQ.deq;
-        end
+    rule emitWqeResponse (wqeResponsePending && wqeRespQ.notFull);
+        wqeRespQ.enq(wqeResponse);
+        wqeResponsePending <= False;
     endrule
 
-    rule doSent (sentQ.notEmpty);
-        let ev = sentQ.first;
-        Maybe#(Bit#(6)) m = findJnlByPsn(jnls, ev.qpn, ev.qpEpoch, ev.psn, 0);
-        Bool hit = isValid(m) && jnls[fromMaybe(0, m)].state == 1;
-        jnls <= markSent(jnls, m);
-        qps <= applySentAll(qps, ev, hit, 0);
+    Reg#(RetxPacketReserveHw) reserveReq <- mkRegU;
+    Reg#(RetxPacketGrantHw) reserveGrant <- mkRegU;
+    Reg#(Bit#(6)) reserveSlot <- mkRegU;
+    Reg#(Rec) reserveRec <- mkRegU;
+    Reg#(Qp) reserveQp <- mkRegU;
+    Reg#(Bool) reserveQpFound <- mkRegU;
+    Reg#(Bool) reserveAccept <- mkRegU;
+    Reg#(Bool) reserveReject <- mkRegU;
+    Reg#(Vector#(8, Rec)) reserveBanks <- mkRegU;
+    Reg#(Bit#(3)) reservePhase <- mkReg(0);
+    Reg#(Bool) reserveWindowOk <- mkReg(False);
+    Reg#(Bool) reserveRecordOk <- mkReg(False);
+    Reg#(RetxSentEventHw) sentEvent <- mkRegU;
+    Reg#(Bool) sentPending <- mkReg(False);
+    Reg#(Bool) sentCommitReady <- mkReg(False);
+    Reg#(Bool) sentCommitHit <- mkRegU;
+    Reg#(Maybe#(Bit#(6))) sentMatch <- mkReg(tagged Invalid);
+    Reg#(Bit#(64)) sentHitMask <- mkReg(0);
+    Reg#(Bool) sentCompared <- mkReg(False);
+    Reg#(Bool) sentMatched <- mkReg(False);
+
+    rule armReserve (resQ.notEmpty && reservePhase == 0 && !scanning && feedbackPhase == 0
+                     && snapshotPhase == 0 && !sentCommitReady);
+        reservePhase <= 6;
+    endrule
+
+    rule captureReserve (reservePhase == 6 && resQ.notEmpty);
+        reserveReq <= resQ.first;
+        resQ.deq;
+        reservePhase <= 1;
+    endrule
+
+    rule readReserveRecord (reservePhase == 1 && grantQ.notFull);
+        Vector#(8, Rec) rows = newVector;
+        for (Integer bank = 0; bank < 8; bank = bank + 1) begin
+            Bit#(3) b = fromInteger(bank);
+            rows[bank] = recs[{b, reserveReq.recordHandle[2:0]}];
+        end
+        reserveBanks <= rows;
+        reservePhase <= 2;
+    endrule
+
+    rule selectReserveRecord (reservePhase == 2);
+        reserveRec <= reserveBanks[reserveReq.recordHandle[5:3]];
+        let qm = findQp(qps, reserveReq.qpn, 0);
+        reserveQp <= qps[fromMaybe(0, qm)];
+        reserveQpFound <= isValid(qm);
+        reservePhase <= 3;
+    endrule
+
+    rule checkReserve (reservePhase == 3);
+        let req = reserveReq;
+        reserveWindowOk <= reserveQpFound && reserveQp.enabled
+            && reserveQp.epoch == req.qpEpoch
+            && psnInWindow(reserveQp.ackPsn, req.psn);
+        reserveRecordOk <= reserveRec.valid && reserveRec.handle == req.recordHandle
+            && reserveRec.qpn == req.qpn && reserveRec.epoch == req.qpEpoch;
+        reservePhase <= 4;
+    endrule
+
+    rule decideReserve (reservePhase == 4);
+        Bit#(6) slot = truncate(journalsAllocated);
+        Bool accept = reserveWindowOk && reserveRecordOk && journalsAllocated < 64;
+        reserveSlot <= slot;
+        reserveAccept <= accept;
+        reserveReject <= !reserveWindowOk;
+        if (accept) begin
+            journalWriteData <= reservedJournal(reserveReq, reserveRec, slot);
+            journalWriteMask <= 64'h1 << slot;
+        end
+        reservePhase <= 5;
+    endrule
+
+    rule doReserve (reservePhase == 5);
+        let req = reserveReq;
+        if (reserveAccept) begin
+            Bit#(6) idx = reserveSlot;
+            Bit#(32) replay = {26'd1, idx};
+            journalStates <= update(journalStates, idx, 1);
+            journalsAllocated <= journalsAllocated + 1;
+            journalValidMask <= journalValidMask | (64'h1 << idx);
+            reserveGrant <= RetxPacketGrantHw { ok: 1, reason: 0, replayHandle: replay };
+            reservePhase <= 7;
+        end
+        else if (reserveReject) begin
+            reserveGrant <= RetxPacketGrantHw { ok: 0, reason: 3, replayHandle: 0 };
+            reservePhase <= 7;
+        end
+        else reservePhase <= 1;
+    endrule
+
+    rule emitReserveGrant (reservePhase == 7 && grantQ.notFull);
+        grantQ.enq(reserveGrant);
+        reservePhase <= 0;
+    endrule
+
+    rule captureSent (sentQ.notEmpty && !sentPending && !sentCommitReady && feedbackPhase == 0 && snapshotPhase == 0);
+        sentEvent <= sentQ.first;
         sentQ.deq;
+        sentPending <= True;
+        sentCompared <= False;
+        sentMatched <= False;
     endrule
 
-    rule doFeedback (fbQ.notEmpty);
-        let fb = fbQ.first;
-        Vector#(64, Jnl) njs = ackJournals(jnls, 0, fb.qpn, fb.qpEpoch,
-            fb.ackPsn, fb.sackBase, fb.sackBitmap, fb.sackValidBits);
-        Bit#(64) rel = releaseMaskFor(jnls, njs, 0);
-        pendingRelease <= pendingRelease | rel;
-        jnls <= njs;
-        recs <= completeRecords(recs, fb.qpn, fb.qpEpoch, fb.ackPsn, 0);
-        qps <= applyFeedbackAll(qps, fb, 0);
+    rule compareSent (sentPending && !sentCompared);
+        sentHitMask <= journalHits(jnls, sentEvent.qpn, sentEvent.qpEpoch, sentEvent.psn);
+        sentCompared <= True;
+    endrule
+
+    rule searchSent (sentPending && sentCompared && !sentMatched);
+        sentMatch <= firstSetBit(sentHitMask, 0);
+        sentMatched <= True;
+    endrule
+
+    rule prepareSentCommit (sentPending && sentMatched && !sentCommitReady && reservePhase == 0
+                            && snapshotPhase == 0 && feedbackPhase == 0);
+        let ev = sentEvent;
+        let m = sentMatch;
+        Bool hit = isValid(m) && jnls[fromMaybe(0, m)].state == 1;
+        journalStates <= markSentStates(journalStates, m);
+        sentCommitHit <= hit;
+        sentCommitReady <= True;
+    endrule
+
+    rule doSent (sentCommitReady);
+        for (Integer i = 0; i < 4; i = i + 1) begin
+            let q = qps[i];
+            if (sentCommitHit && q.qpn == sentEvent.qpn && q.epoch == sentEvent.qpEpoch) begin
+                qpsMax[i] <= sentEvent.psn;
+                qpsGeneration[i] <= q.sbGen + 1;
+            end
+        end
+        sentCommitReady <= False;
+        sentPending <= False;
+    endrule
+
+    rule prefetchFeedback (fbQ.notEmpty && !feedbackFrontValid);
+        feedbackFront <= fbQ.first;
         fbQ.deq;
+        feedbackFrontValid <= True;
     endrule
 
-    rule startSnapshot (snapReqQ.notEmpty && !scanning && snapHdrQ.notFull);
-        let req = snapReqQ.first;
-        Maybe#(Bit#(2)) qm = findQp(qps, req.qpn, 0);
-        if (isValid(qm)) begin
-            let q = qps[fromMaybe(0, qm)];
-            Bit#(16) holes = countState(jnls, q.qpn, q.epoch, 2, 0);
-            Bit#(16) sacked = countState(jnls, q.qpn, q.epoch, 3, 0);
-            Bit#(16) span = truncate(q.maxPsn - q.ackPsn);
-            Bit#(16) validBits = span > 16 ? 16 : span;
-            snapHdrQ.enq(RetxSnapshotHdrHw {
-                qpn: q.qpn, qpEpoch: q.epoch, scoreboardGeneration: q.sbGen,
-                ackPsn: q.ackPsn, sackBase: q.ackPsn + 1,
-                outstandingCount: span, holeCount: holes, sackValidBits: validBits,
-                nakValid: q.nakValid, nakCode: q.nakCode, nakPsn: q.nakPsn,
-                oooCount: q.ooo,
-                bitmap: bitmapFor(jnls, q.ackPsn, q.ackPsn + 1, validBits, 0),
-                flags: 0, entryCount: truncate(holes) });
+    rule beginFeedback (feedbackFrontValid && feedbackPhase == 0 && !completionPending && !sentPending
+                        && !sentQ.notEmpty && reservePhase == 0 && snapshotPhase == 0
+                        && (scanning || !resQ.notEmpty));
+        feedbackPhase <= 4;
+    endrule
+
+    rule captureFeedback (feedbackPhase == 4 && feedbackFrontValid);
+        feedbackEvent <= feedbackFront;
+        feedbackFrontValid <= False;
+        feedbackPhase <= 1;
+    endrule
+
+    rule classifyFeedback (feedbackPhase == 1);
+        let fb = feedbackEvent;
+        Vector#(64, Bit#(24)) offsets = newVector;
+        Bit#(64) matched = 0;
+        Bit#(64) cumulative = 0;
+        for (Integer k = 0; k < 64; k = k + 1) begin
+            let j = jnls[k];
+            offsets[k] = j.psn - fb.sackBase;
+            matched[k] = pack(j.valid && j.qpn == fb.qpn && j.epoch == fb.qpEpoch);
+            cumulative[k] = pack(psnLE(j.psn, fb.ackPsn));
+        end
+        feedbackOffsets <= offsets;
+        feedbackMatches <= matched;
+        feedbackCumulative <= cumulative;
+        feedbackPhase <= 2;
+    endrule
+
+    rule selectFeedbackBitmap (feedbackPhase == 2);
+        let fb = feedbackEvent;
+        Bit#(64) sacked = 0;
+        for (Integer k = 0; k < 64; k = k + 1) begin
+            let off = feedbackOffsets[k];
+            sacked[k] = pack(feedbackMatches[k] == 1 && off < zeroExtend(fb.sackValidBits)
+                            && fb.sackBitmap[off[6:0]] == 1);
+        end
+        feedbackSacked <= sacked;
+        feedbackPhase <= 3;
+    endrule
+
+    rule doFeedback (feedbackPhase == 3 && !sentCommitReady);
+        let fb = feedbackEvent;
+        Vector#(64, Bit#(3)) nextStates = journalStates;
+        Bit#(64) rel = 0;
+        for (Integer k = 0; k < 64; k = k + 1) begin
+            let old = jnls[k];
+            Bit#(3) state = old.state;
+            if (feedbackMatches[k] == 1) begin
+                if (feedbackCumulative[k] == 1) state = 4;
+                else if (feedbackSacked[k] == 1 && old.state == 2) state = 3;
+                rel[k] = pack(old.state == 2 && isTerminal(state));
+            end
+            nextStates[k] = state;
+        end
+        pendingRelease <= pendingRelease | rel;
+        journalStates <= nextStates;
+        completionEvent <= fb;
+        completionPending <= True;
+        for (Integer i = 0; i < 4; i = i + 1) begin
+            let q = qps[i];
+            if (q.qpn == fb.qpn && q.epoch == fb.qpEpoch) begin
+                if (psnLE(q.ackPsn, fb.ackPsn)) qpsAck[i] <= fb.ackPsn;
+                qpsGeneration[i] <= q.sbGen + 1;
+                qpsNak[i] <= {fb.nakValid, fb.nakCode, fb.nakPsn};
+                qpsOoo[i] <= fb.oooCount;
+            end
+        end
+        feedbackPhase <= 0;
+    endrule
+
+    // Record bookkeeping must not gate the journal/QP commit through WQE FIFO urgency.
+    rule completeWqeRecords (completionPending && feedbackPhase == 0);
+        let fb = completionEvent;
+        recordStorage <= completeRecords(recs, fb.qpn, fb.qpEpoch, fb.ackPsn, 0);
+        completionPending <= False;
+    endrule
+
+    rule captureSnapshotRequest (snapReqQ.notEmpty && !snapshotPending && snapshotPhase == 0);
+        snapshotRequest <= snapReqQ.first;
+        snapReqQ.deq;
+        snapshotPending <= True;
+    endrule
+
+    rule startSnapshot (snapshotPending && !scanning && snapHdrQ.notFull && snapshotPhase == 0
+                        && reservePhase == 0 && feedbackPhase == 0 && !resQ.notEmpty
+                        && !sentPending && !sentQ.notEmpty && !fbQ.notEmpty && !feedbackFrontValid);
+        snapshotPending <= False;
+        snapshotPhase <= 4;
+    endrule
+
+    rule lookupSnapshotQp (snapshotPhase == 4);
+        let qm = findQp(qps, snapshotRequest.qpn, 0);
+        snapshotQpMatch <= qm;
+        snapshotQpFound <= isValid(qm);
+        snapshotPhase <= 6;
+    endrule
+
+    rule readSnapshotQp (snapshotPhase == 6);
+        snapshotQp <= qps[fromMaybe(0, snapshotQpMatch)];
+        snapshotPhase <= 5;
+    endrule
+
+    rule activateSnapshot (snapshotPhase == 5 && snapHdrQ.notFull);
+        if (snapshotQpFound) begin
+            let q = snapshotQp;
+            snapshotPhase <= 1;
             scanQpn <= q.qpn; scanEpoch <= q.epoch;
             scanIndex <= 0; emitted <= 0; scanning <= True;
-            snapReqQ.deq;
         end
         else begin
             snapHdrQ.enq(unpack(0));
-            snapReqQ.deq;
+            snapshotPhase <= 0;
         end
     endrule
 
-    rule scanSnapshot (scanning && snapEntryQ.notFull);
-        let j = jnls[scanIndex];
-        if (j.valid && j.qpn == scanQpn && j.epoch == scanEpoch
-            && j.state == 2) begin
+    // Only FIFO-facing phases can stall; other stages always advance or idle.
+    rule holdSnapshotActivate (snapshotPhase == 5);
+        snapshotPhase <= 5;
+    endrule
+
+    rule holdSnapshotEmit (snapshotPhase == 3);
+        snapshotPhase <= 3;
+    endrule
+
+    rule captureSnapshotFacts (snapshotPhase == 1);
+        let q = snapshotQp;
+        Bit#(16) span = truncate(q.maxPsn - q.ackPsn);
+        Bit#(16) validBits = span > 16 ? 16 : span;
+        Bit#(64) holes = 0;
+        Vector#(64, Bit#(5)) facts = newVector;
+        for (Integer k = 0; k < 64; k = k + 1) begin
+            let j = jnls[k];
+            holes[k] = pack(j.valid && j.qpn == q.qpn && j.epoch == q.epoch && j.state == 2);
+            Bit#(24) off = j.psn - (q.ackPsn + 1);
+            // The hardware window is at most 16; upper 112 ABI bitmap bits are zero.
+            Bool sack = j.valid && j.state == 3 && off < zeroExtend(validBits);
+            facts[k] = {pack(sack), off[3:0]};
+        end
+        snapshotSpan <= span;
+        snapshotValidBits <= validBits;
+        snapshotHoleMask <= holes;
+        snapshotSackFacts <= facts;
+        snapshotPhase <= 2;
+    endrule
+
+    rule reduceSnapshotGroups (snapshotPhase == 2);
+        Vector#(8, Bit#(4)) totals = newVector;
+        Vector#(8, Bit#(16)) maps = newVector;
+        for (Integer group = 0; group < 8; group = group + 1) begin
+            Vector#(8, Bit#(4)) counts = newVector;
+            Bit#(16) bitmap = 0;
+            for (Integer k = 0; k < 8; k = k + 1) begin
+                Integer idx = group * 8 + k;
+                counts[k] = zeroExtend(snapshotHoleMask[idx]);
+                let fact = snapshotSackFacts[idx];
+                if (fact[4] == 1) bitmap = bitmap | (16'h1 << fact[3:0]);
+            end
+            for (Integer stride = 1; stride < 8; stride = stride * 2)
+                for (Integer k = 0; k < 8; k = k + 2 * stride)
+                    counts[k] = counts[k] + counts[k + stride];
+            totals[group] = counts[0];
+            maps[group] = bitmap;
+        end
+        snapshotHoleCounts <= totals;
+        snapshotSackMaps <= maps;
+        snapshotPhase <= 3;
+    endrule
+
+    rule emitSnapshotHeader (snapshotPhase == 3 && snapHdrQ.notFull);
+        Vector#(8, Bit#(7)) counts = newVector;
+        Bit#(16) bitmap = 0;
+        for (Integer k = 0; k < 8; k = k + 1) begin
+            counts[k] = zeroExtend(snapshotHoleCounts[k]);
+            bitmap = bitmap | snapshotSackMaps[k];
+        end
+        for (Integer stride = 1; stride < 8; stride = stride * 2)
+            for (Integer k = 0; k < 8; k = k + 2 * stride)
+                counts[k] = counts[k] + counts[k + stride];
+        Bit#(16) holes = zeroExtend(counts[0]);
+        let q = snapshotQp;
+        snapHdrQ.enq(RetxSnapshotHdrHw {
+            qpn: q.qpn, qpEpoch: q.epoch, scoreboardGeneration: q.sbGen,
+            ackPsn: q.ackPsn, sackBase: q.ackPsn + 1,
+            outstandingCount: snapshotSpan, holeCount: holes, sackValidBits: snapshotValidBits,
+            nakValid: q.nakValid, nakCode: q.nakCode, nakPsn: q.nakPsn,
+            oooCount: q.ooo, bitmap: zeroExtend(bitmap), flags: 0, entryCount: truncate(holes) });
+        snapshotPhase <= 0;
+    endrule
+
+    rule readSnapshotBanks (scanning && snapshotPhase == 0 && scanPhase == 0);
+        Vector#(8, Jnl) rows = newVector;
+        for (Integer bank = 0; bank < 8; bank = bank + 1) begin
+            Bit#(3) b = fromInteger(bank);
+            rows[bank] = jnls[{b, scanIndex[2:0]}];
+        end
+        scanBanks <= rows;
+        scanPhase <= 1;
+    endrule
+
+    rule selectSnapshotRow (scanning && scanPhase == 1);
+        scanJournal <= scanBanks[scanIndex[5:3]];
+        scanJournalValid <= snapshotHoleMask[scanIndex] == 1;
+        scanPhase <= 2;
+    endrule
+
+    rule scanSnapshot (scanning && scanPhase == 2 && snapEntryQ.notFull);
+        let j = scanJournal;
+        // Metadata is immutable until reset; use the captured status for a coherent snapshot.
+        if (scanJournalValid) begin
             snapEntryQ.enq(RetxHoleEntry {
                 psn: j.psn, record_handle: j.handle, request_id: j.reqId,
                 packet_index: j.pidx, packet_count: j.pcount,
@@ -433,29 +868,85 @@ module mkRetxStateManager(RetxStateManagerIfc);
                 ev_profile: j.ep, mrc_msn: j.msn, msn_valid: j.msnValid,
                 is_first: j.first, is_last: j.last, reserved0: 0 });
         end
+        scanPhase <= 0;
         if (scanIndex == 63) scanning <= False;
         else scanIndex <= scanIndex + 1;
     endrule
 
-    rule doAdmission (admQ.notEmpty && admGrantQ.notFull);
-        let req = admQ.first;
+    Reg#(RetxAdmissionReqHw) admissionReq <- mkRegU;
+    Reg#(Maybe#(Bit#(6))) admissionMatch <- mkReg(tagged Invalid);
+    Reg#(Bit#(64)) admissionHitMask <- mkReg(0);
+    Reg#(Vector#(8, Jnl)) admissionBanks <- mkRegU;
+    Reg#(Jnl) admissionJournal <- mkRegU;
+    Reg#(Bool) admissionQpOk <- mkRegU;
+    Reg#(Bool) admissionPsnOk <- mkRegU;
+    Reg#(Bool) admissionRecordOk <- mkRegU;
+    Reg#(RetxAdmissionGrantHw) admissionGrant <- mkRegU;
+    Reg#(Bit#(3)) admissionPhase <- mkReg(0);
+
+    rule captureAdmission (admQ.notEmpty && admissionPhase == 0);
+        admissionReq <= admQ.first;
+        admQ.deq;
+        admissionPhase <= 1;
+    endrule
+
+    rule compareAdmission (admissionPhase == 1);
+        admissionHitMask <= journalHits(jnls, admissionReq.qpn,
+                                       admissionReq.qpEpoch, admissionReq.psn);
+        admissionPhase <= 2;
+    endrule
+
+    rule searchAdmission (admissionPhase == 2);
+        admissionMatch <= firstSetBit(admissionHitMask, 0);
+        admissionPhase <= 3;
+    endrule
+
+    rule readAdmission (admissionPhase == 3);
+        Bit#(6) idx = truncate(pack(admissionMatch));
+        Vector#(8, Jnl) rows = newVector;
+        for (Integer bank = 0; bank < 8; bank = bank + 1) begin
+            Bit#(3) b = fromInteger(bank);
+            rows[bank] = jnls[{b, idx[2:0]}];
+        end
+        admissionBanks <= rows;
+        admissionPhase <= 4;
+    endrule
+
+    rule selectAdmission (admissionPhase == 4);
+        Bit#(6) idx = truncate(pack(admissionMatch));
+        admissionJournal <= admissionBanks[idx[5:3]];
+        admissionPhase <= 5;
+    endrule
+
+    // Only this engine produces grants: reserve space before accepting against live state.
+    rule checkAdmission (admissionPhase == 5 && admGrantQ.notFull);
+        let req = admissionReq;
         Maybe#(Bit#(2)) qm = findQp(qps, req.qpn, 0);
-        Bool qpOk = isValid(qm) && qps[fromMaybe(0, qm)].enabled
+        admissionQpOk <= isValid(qm) && qps[fromMaybe(0, qm)].enabled
             && qps[fromMaybe(0, qm)].epoch == req.qpEpoch;
-        Maybe#(Bit#(6)) jm = findJnlByPsn(jnls, req.qpn, req.qpEpoch, req.psn, 0);
-        Bool psnOk = isValid(jm) && jnls[fromMaybe(0, jm)].state == 2;
-        Bool recOk = isValid(jm) && jnls[fromMaybe(0, jm)].handle == req.recordHandle
-            && jnls[fromMaybe(0, jm)].pidx == req.expectedPacketIndex
-            && jnls[fromMaybe(0, jm)].reqId == req.expectedRequestId;
-        Bit#(32) replay = isValid(jm) ? jnls[fromMaybe(0, jm)].replay : 0;
+        let jm = admissionMatch;
+        let selected = admissionJournal;
+        // Invalid indices may carry arbitrary bits; validity always masks their payload.
+        Bit#(6) idx = truncate(pack(jm));
+        admissionPsnOk <= isValid(jm) && jnls[idx].state == 2;
+        admissionRecordOk <= isValid(jm) && selected.handle == req.recordHandle
+            && selected.pidx == req.expectedPacketIndex
+            && selected.reqId == req.expectedRequestId;
+        admissionPhase <= 6;
+    endrule
+
+    rule buildAdmissionGrant (admissionPhase == 6);
+        let req = admissionReq;
+        let selected = admissionJournal;
+        Bit#(32) replay = selected.replay;
         RetxAdmissionGrantHw g = unpack(0);
-        if (!qpOk) begin g.ok = 0; g.status = 6; g.reason = 9; end
-        else if (!psnOk) begin g.ok = 0; g.status = 3; g.reason = 1; end
-        else if (!recOk) begin g.ok = 0; g.status = 6; g.reason = 10; end
+        if (!admissionQpOk) begin g.ok = 0; g.status = 6; g.reason = 9; end
+        else if (!admissionPsnOk) begin g.ok = 0; g.status = 3; g.reason = 1; end
+        else if (!admissionRecordOk) begin g.ok = 0; g.status = 6; g.reason = 10; end
         else begin
             g.ok = 1; g.status = 1; g.reason = 0;
             g.recordHandle = req.recordHandle; g.replayHandle = replay;
-            let j = jnls[fromMaybe(0, jm)];
+            let j = selected;
             g.requestId = j.reqId; g.packetIndex = j.pidx;
             g.packetCount = j.pcount; g.psn = j.psn; g.opcode = j.opcode;
             g.pmtu = j.pmtu; g.remoteAddr = j.addr; g.remoteKey = j.key;
@@ -464,28 +955,52 @@ module mkRetxStateManager(RetxStateManagerIfc);
             g.first = j.first; g.last = j.last; g.wireProfile = j.wp;
             g.evProfile = j.ep; g.mrcMsn = j.msn;
         end
-        admGrantQ.enq(g);
-        admQ.deq;
+        admissionGrant <= g;
+        admissionPhase <= 7;
     endrule
 
-    method Action configureQp(RetxQpConfigHw cfg);
+    rule emitAdmissionGrant (admissionPhase == 7 && admGrantQ.notFull);
+        admGrantQ.enq(admissionGrant);
+        admissionPhase <= 0;
+    endrule
+
+    Reg#(Bool) ownershipCheckReady <- mkReg(False);
+    rule initializeOwnershipCheck;
+        ownershipCheckReady <= True;
+    endrule
+
+    rule checkMutationOwnership (ownershipCheckReady);
+        dynamicAssert(!(feedbackPhase != 0 && reservePhase != 0),
+                      "Feedback and reserve mutation owners overlap");
+        dynamicAssert(!(feedbackPhase != 0 && snapshotPhase != 0),
+                      "Feedback and snapshot header owners overlap");
+    endrule
+
+    method Action configureQp(RetxQpConfigHw cfg) if ((reservePhase < 2 || reservePhase == 5) && !sentCommitReady && feedbackPhase == 0 && snapshotPhase == 0);
         Maybe#(Bit#(2)) m = findQp(qps, cfg.qpn, 0);
         Bit#(2) idx = isValid(m) ? fromMaybe(0, m) : truncate(cfg.qpn);
-        qps <= update(qps, idx, Qp { enabled: cfg.enable == 1, qpn: cfg.qpn,
-                       epoch: cfg.qpEpoch, ackPsn: cfg.initialPsn - 1,
-                       maxPsn: cfg.initialPsn - 1, sbGen: 0, nakValid: 0,
-                       nakCode: 0, nakPsn: 0, ooo: 0 });
+        qpsKeys[idx] <= {cfg.qpn, cfg.qpEpoch};
+        qpsEnabled[idx] <= cfg.enable == 1;
+        qpsAck[idx] <= cfg.initialPsn - 1;
+        qpsMax[idx] <= cfg.initialPsn - 1;
+        qpsGeneration[idx] <= 0;
+        qpsNak[idx] <= 0;
+        qpsOoo[idx] <= 0;
     endmethod
 
-    method Action configureQpAt(Bit#(2) idx, RetxQpConfigHw cfg);
-        qps <= update(qps, idx, Qp { enabled: cfg.enable == 1, qpn: cfg.qpn,
-                       epoch: cfg.qpEpoch, ackPsn: cfg.initialPsn - 1,
-                       maxPsn: cfg.initialPsn - 1, sbGen: 0, nakValid: 0,
-                       nakCode: 0, nakPsn: 0, ooo: 0 });
+    method Action configureQpAt(Bit#(2) idx, RetxQpConfigHw cfg) if ((reservePhase < 2 || reservePhase == 5) && !sentCommitReady && feedbackPhase == 0 && snapshotPhase == 0);
+        qpsKeys[idx] <= {cfg.qpn, cfg.qpEpoch};
+        qpsEnabled[idx] <= cfg.enable == 1;
+        qpsAck[idx] <= cfg.initialPsn - 1;
+        qpsMax[idx] <= cfg.initialPsn - 1;
+        qpsGeneration[idx] <= 0;
+        qpsNak[idx] <= 0;
+        qpsOoo[idx] <= 0;
     endmethod
 
-    method Action resetQp(Bit#(24) qpn);
-        qps <= disableQp(qps, qpn, 0);
+    method Action resetQp(Bit#(24) qpn) if ((reservePhase < 2 || reservePhase == 5) && !sentCommitReady && feedbackPhase == 0 && snapshotPhase == 0);
+        for (Integer i = 0; i < 4; i = i + 1)
+            if (qps[i].qpn == qpn) qpsEnabled[i] <= False;
     endmethod
 
     interface wqeRegisterIn = toPipeIn(wqeQ);

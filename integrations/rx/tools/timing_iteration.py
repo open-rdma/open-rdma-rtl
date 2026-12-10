@@ -8,6 +8,7 @@ from datetime import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -31,6 +32,8 @@ def sources() -> dict[str, str]:
     for base in [MODULE, ROOT / "shared", *(module_dirs()[n] for n in range(1, 9))]:
         paths.extend(p for p in base.rglob("*") if p.is_file()
                      and not {"build", "__pycache__"}.intersection(p.relative_to(base).parts)
+                     # Retx-only TB helpers are not imported by RX tests/export/preflight.
+                     and not p.is_relative_to(ROOT / "shared/python/openrdma_flow_tb/retx")
                      and (p.suffix in {".bsv", ".py", ".tcl", ".sdc", ".mk"} or p.name == "Makefile"))
     return {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(set(paths))}
 
@@ -43,9 +46,35 @@ def verify_xml(path: Path, expected: int) -> dict:
     return {"tests": len(cases), "passed": len(cases)}
 
 
-def inspect_design_assistant(project: Path) -> dict:
+def revision_name(target_mhz: float = 400) -> str:
+    if not math.isfinite(target_mhz) or not 50 <= target_mhz <= 1000:
+        raise ValueError("Target MHz must be finite and between 50 and 1000")
+    return f"rx_core_{target_mhz:g}mhz".replace(".", "p")
+
+
+def clock_period_ns(target_mhz: float = 400) -> float:
+    revision_name(target_mhz)
+    # Quartus timing-netlist resolution is 1 ps. Round down, never relax target.
+    return math.floor(1_000_000 / target_mhz + 1e-9) / 1000
+
+
+def fitter_period_ns(target_mhz: float, margin_ns: float) -> float:
+    return math.floor((clock_period_ns(target_mhz) - margin_ns) * 1000 + 1e-9) / 1000
+
+
+def timing_sdc(target_mhz: float = 400) -> str:
+    revision_name(target_mhz)
+    text = (MODULE / "quartus/rx_core_400mhz.sdc").read_text()
+    if target_mhz != 400:
+        text = text.replace("create_clock -name rx_clk -period 2.500",
+                            f"create_clock -name rx_clk -period {clock_period_ns(target_mhz):.3f}")
+    return text
+
+
+def inspect_design_assistant(project: Path, target_mhz: float = 400) -> dict:
+    revision = revision_name(target_mhz)
     output = project / "output_files"
-    text = (output / "rx_core_400mhz.tq.drc.signoff.rpt").read_text()
+    text = (output / f"{revision}.tq.drc.signoff.rpt").read_text()
     rules = {}
     for code, severity, violations, waived in re.findall(
             r"^;\s*([A-Z]+-\d+)\s+-[^;]+;\s*(High|Medium|Low)\s*;\s*([\d,+]+)\s*;\s*([\d,]+)\s*;", text, re.M):
@@ -57,7 +86,7 @@ def inspect_design_assistant(project: Path) -> dict:
                        "waived": int(waived.replace(",", ""))}
     if not {"CDC-50006", "CDC-50007", "FLP-10501"} <= rules.keys():
         raise RuntimeError("Incomplete Design Assistant signoff report")
-    sta = (output / "rx_core_400mhz.sta.rpt").read_text()
+    sta = (output / f"{revision}.sta.rpt").read_text()
     flags = {}
     for name in ("Design Closure Summary", "Timing Closure", "Design Assistant Summary"):
         matches = re.findall(rf"^;[ \t]*{re.escape(name)}[ \t]*;[ \t]*([^;\r\n]+?)[ \t]*;[ \t]*$", sta, re.M)
@@ -76,8 +105,8 @@ def inspect_design_assistant(project: Path) -> dict:
         problems.append(f"Quartus Timing Closure: {flags['Timing Closure']}")
     # Retain earlier-stage reset-release findings; OOC signoff is not board signoff.
     earlier = {}
-    for stage, filename in (("elaborated", "rx_core_400mhz.drc.partitioned.rpt"),
-                            ("synthesized", "rx_core_400mhz.drc.synthesized.rpt")):
+    for stage, filename in (("elaborated", f"{revision}.drc.partitioned.rpt"),
+                            ("synthesized", f"{revision}.drc.synthesized.rpt")):
         path = output / filename
         if not path.is_file():
             raise RuntimeError(f"Missing {stage} Design Assistant report")
@@ -90,10 +119,14 @@ def inspect_design_assistant(project: Path) -> dict:
             "scope": "OOC timing signoff High rules and GUI Design Closure; NOT board/reset-release signoff"}
 
 
-def inspect_reports(project: Path) -> dict:
-    sdc = (project / "rx_core_400mhz.sdc").read_text()
+def inspect_reports(project: Path, target_mhz: float = 400,
+                    setup_margin_goal_ns: float = 0) -> dict:
+    revision = revision_name(target_mhz)
+    if not math.isfinite(setup_margin_goal_ns) or setup_margin_goal_ns < 0:
+        raise ValueError("Setup margin goal must be finite and nonnegative")
+    sdc = (project / f"{revision}.sdc").read_text()
     # Require the exact reviewed constraint file, not just plausible exceptions.
-    if sdc != (MODULE / "quartus/rx_core_400mhz.sdc").read_text():
+    if sdc != timing_sdc(target_mhz):
         raise RuntimeError("Project SDC differs from reviewed RX constraints")
     exceptions = re.findall(r"(?m)^\s*set_false_path[^\n]*", sdc)
     if sorted(s.strip() for s in exceptions) != sorted(("set_false_path -from $virtual_inputs", "set_false_path -to [all_outputs]")):
@@ -129,8 +162,8 @@ def inspect_reports(project: Path) -> dict:
         if not match:
             raise RuntimeError(f"Missing rx_clk Fmax at corner {corner}")
         fmax[corner] = {"fmax_mhz": float(match[1]), "restricted_fmax_mhz": float(match[2])}
-        if min(float(match[1]), float(match[2])) < 400:
-            problems.append(f"Fmax below 400 MHz: corner {corner}")
+        if min(float(match[1]), float(match[2])) < target_mhz:
+            problems.append(f"Fmax below {target_mhz:g} MHz: corner {corner}")
     text = (reports / "check_timing.rpt").read_text()
     checks = {name: int(count) for name, count in re.findall(r"^;\s*(\w+)\s*;\s*(\d+)\s*;", text, re.M)}
     if not {"no_clock", "no_input_delay", "no_output_delay", "unsupported_latches"} <= checks.keys():
@@ -149,10 +182,10 @@ def inspect_reports(project: Path) -> dict:
         raise RuntimeError("A production module has no retained registers")
     if inventory["all_internal"] <= inventory["core_internal"]:
         raise RuntimeError("Registered external boundary is missing")
-    fit_summary = (project / "output_files/rx_core_400mhz.fit.summary").read_text()
+    fit_summary = (project / f"output_files/{revision}.fit.summary").read_text()
     if "Fitter Status : Successful" not in fit_summary:
         raise RuntimeError("Fitter did not complete")
-    fit = (project / "output_files/rx_core_400mhz.fit.rpt").read_text().splitlines()
+    fit = (project / f"output_files/{revision}.fit.rpt").read_text().splitlines()
     start = next(i for i, line in enumerate(fit) if line.startswith(";") and "Fitter RAM Summary" in line)
     header = next(i for i in range(start + 1, start + 8) if "M20K blocks" in fit[i])
     columns = [v.strip() for v in fit[header].split(";")[1:-1]]
@@ -178,9 +211,15 @@ def inspect_reports(project: Path) -> dict:
     if len(pending_banks) != 1:
         problems.append("Expected complete 64x217 M6 pending-packet M20K memory")
     timing_passed = not problems
-    design_assistant = inspect_design_assistant(project)
+    design_assistant = inspect_design_assistant(project, target_mhz)
     problems.extend(design_assistant["problems"])
+    worst_setup = min(float(r["slack_ns"]) for r in rows if r["check"] == "setup")
+    worst_hold = min(float(r["slack_ns"]) for r in rows if r["check"] == "hold")
     return {"passed": not problems, "timing_passed": timing_passed,
+            "worst_setup_slack_ns": worst_setup, "worst_hold_slack_ns": worst_hold,
+            "requested_setup_margin_ns": setup_margin_goal_ns,
+            "setup_margin_goal_met": timing_passed and worst_setup >= setup_margin_goal_ns,
+            "setup_margin_shortfall_ns": max(0.0, setup_margin_goal_ns - worst_setup),
             "design_assistant_passed": design_assistant["passed"],
             "design_closure_passed": design_assistant["summary"]["Design Closure Summary"] == "Pass",
             "design_assistant": design_assistant, "problems": problems, "paths": rows,
@@ -195,9 +234,21 @@ def main() -> int:
     parser.add_argument("--bsc", default=os.getenv("BSC", "bsc"))
     parser.add_argument("--run-root", type=Path, default=MODULE / "build/timing-iterations")
     parser.add_argument("--inspect-project", type=Path)
+    parser.add_argument("--target-mhz", type=float, default=400)
+    parser.add_argument("--setup-margin-ns", type=float, default=0,
+                        help="Desired setup headroom; reported separately from frequency pass")
+    parser.add_argument("--fit-margin-ns", type=float, default=0,
+                        help="Tighten the fitter period only, then sign off at target-mhz")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--logic-fifo-profile", choices=("none", "m4-control", "m4-ingress", "rx-control"), default="none")
     args = parser.parse_args()
+    revision = revision_name(args.target_mhz)
+    if (not math.isfinite(args.setup_margin_ns) or args.setup_margin_ns < 0
+            or not math.isfinite(args.fit_margin_ns) or not 0 <= args.fit_margin_ns < clock_period_ns(args.target_mhz)
+            or args.seed < 1):
+        parser.error("Margins must be finite/nonnegative, fit margin below one period, seed positive")
     if args.inspect_project:
-        result = inspect_reports(args.inspect_project.resolve())
+        result = inspect_reports(args.inspect_project.resolve(), args.target_mhz, args.setup_margin_ns)
         print(json.dumps(result, indent=2))
         return 0 if result["passed"] else 2
     run_root = args.run_root.resolve()
@@ -219,7 +270,12 @@ def main() -> int:
     env = dict(os.environ, PYTHON=sys.executable, BSC=args.bsc,
                PYTHONPATH=str(ROOT / "shared/python") + ":" + str(ROOT / "shared/generated/retx/python"))
     verdict = {"scope": "complete production M4-M8 registered-boundary OOC, NOT board I/O sign-off",
-               "target_mhz": 400, "period_ns": 2.5, "family": args.family, "device": args.device,
+               "target_mhz": args.target_mhz, "ideal_period_ns": 1000 / args.target_mhz,
+               "period_ns": clock_period_ns(args.target_mhz),
+               "requested_setup_margin_ns": args.setup_margin_ns, "fit_margin_ns": args.fit_margin_ns,
+               "fit_period_ns": fitter_period_ns(args.target_mhz, args.fit_margin_ns),
+               "seed": args.seed, "revision": revision, "logic_fifo_profile": args.logic_fifo_profile,
+               "family": args.family, "device": args.device,
                "virtual_port_paths_excluded": True, "internal_paths_excluded": False,
                "board_io_passed": None, "iteration": str(run), "tests": {}}
 
@@ -237,10 +293,16 @@ def main() -> int:
         if "PASS: 22528 error arbitration combinations checked" not in (run / "test-error-arbiter.log").read_text():
             raise RuntimeError("Exhaustive error arbitration regression did not finish")
         verdict["error_arbitration_combinations_checked"] = 22528
+        execute("test-m6-divide", ["make", "-C", str(module_dirs()[6]), "test-divide",
+                                  f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
+        if "PASS: 2228224 radix4 quotient/remainder cases checked" not in (run / "test-m6-divide.log").read_text():
+            raise RuntimeError("Radix4 arithmetic verification did not finish")
+        verdict["division_reference_cases_checked"] = 2228224
         execute("production-verilog", ["make", "production-verilog", f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
         execute("export-rtl", [sys.executable, "tools/export_quartus.py", "--bsc", args.bsc,
                                "--reference-tools", str(module_dirs()[1] / "tools"),
-                               "--bdir", str(MODULE / "build/production/verilog"), "--output", str(run / "rtl")])
+                               "--bdir", str(MODULE / "build/production/verilog"), "--output", str(run / "rtl"),
+                               "--logic-fifo-profile", args.logic_fifo_profile])
         quartus = shutil.which("quartus_sh")
         if quartus is None:
             raise RuntimeError("quartus_sh not found")
@@ -264,6 +326,21 @@ def main() -> int:
             m4_xml = module_dirs()[4] / f"build/core/cocotb/{simulator}/results-core-short.xml"
             verdict["tests"][f"m4-core-{simulator}"] = verify_xml(m4_xml, 10)
             shutil.copy2(m4_xml, run / f"test-m4-core-{simulator}.xml")
+            execute(f"test-m6-core-{simulator}", ["make", "-C", str(module_dirs()[6]),
+                    "test-long", f"SIM={simulator}", f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
+            m6_xml = module_dirs()[6] / f"build/cocotb/{simulator}/results-default-long.xml"
+            verdict["tests"][f"m6-core-{simulator}"] = verify_xml(m6_xml, 16)
+            shutil.copy2(m6_xml, run / f"test-m6-core-{simulator}.xml")
+            execute(f"test-m7-core-{simulator}", ["make", "-C", str(module_dirs()[7]),
+                    "test", f"SIM={simulator}", f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
+            m7_xml = module_dirs()[7] / f"build/cocotb/{simulator}/results-default-short.xml"
+            verdict["tests"][f"m7-core-{simulator}"] = verify_xml(m7_xml, 11)
+            shutil.copy2(m7_xml, run / f"test-m7-core-{simulator}.xml")
+            execute(f"test-m8-core-{simulator}", ["make", "-C", str(module_dirs()[8]),
+                    "test", f"SIM={simulator}", f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
+            m8_xml = module_dirs()[8] / f"build/cocotb/{simulator}/results-default-short.xml"
+            verdict["tests"][f"m8-core-{simulator}"] = verify_xml(m8_xml, 13)
+            shutil.copy2(m8_xml, run / f"test-m8-core-{simulator}.xml")
             # The installed Altera functional RAM model is validated with Icarus.
             # Verilator still runs both integration suites using BSC's generic model.
             if simulator == "icarus":
@@ -281,10 +358,11 @@ def main() -> int:
                 shutil.copy2(xml, run / f"test-{target}-{simulator}.xml")
         project = run / "project"
         execute("quartus-compile", ["quartus_sh", "-t", str(MODULE / "tools/quartus_project.tcl"),
-                                   str(run / "rtl"), str(project), args.family, args.device, "compile"])
+                                   str(run / "rtl"), str(project), args.family, args.device, "compile",
+                                   f"{args.target_mhz:g}", str(args.seed), f"{args.fit_margin_ns:g}"])
         execute("timing-report", ["quartus_sta", "-t", str(MODULE / "tools/report_timing.tcl"),
-                                  str(project / "rx_core_400mhz")], allowed=(0, 2))
-        verdict.update(inspect_reports(project))
+                                  str(project / revision), f"{args.target_mhz:g}"], allowed=(0, 2))
+        verdict.update(inspect_reports(project, args.target_mhz, args.setup_margin_ns))
         if sources() != initial:
             raise RuntimeError("Sources changed during iteration; timing result is stale")
         verdict["state"] = ("passed" if verdict["passed"] else

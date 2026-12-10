@@ -1,6 +1,35 @@
 # M3：四通道 MRC TX scheduler 与 wire encapsulation。
 include $(abspath ../shared/make/modules.mk)
 
+# Registered-boundary standalone Quartus benchmark; no board I/O assumptions.
+QUARTUS_FAMILY ?= Agilex 7
+QUARTUS_DEVICE ?= AGIB027R29A1E2VC
+BENCHMARK_DIR ?= build/benchmark
+RTL_BUNDLE ?= build/benchmark-rtl
+
+.PHONY: benchmark-verilog test-benchmark export-quartus timing-iteration
+benchmark-verilog: preflight
+	mkdir -p $(BENCHMARK_DIR)
+	$(BSC) $(BSC_FLAGS) -elab -verilog -remove-dollar -p $(BSC_PATH) \
+		-bdir $(BENCHMARK_DIR) -vdir $(BENCHMARK_DIR) -info-dir $(BENCHMARK_DIR) \
+		-g mkMrcTxBenchmark src/MrcTxBenchmark.bsv
+
+test-benchmark: benchmark-verilog
+	TMPDIR=/tmp TMP=/tmp TEMP=/tmp SIM=$(SIM) BSC=$(BSC) WAVES=$(WAVES) \
+		FLOW_ROOT=$(FLOW_ROOT) RETX_GENERATED_DIR=$(RETX_GENERATED_DIR) \
+		PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
+		$(PYTHON) -m openrdma_flow_tb.sim.runner \
+			--project-root $(CURDIR) --config $(SIM_CONFIG) \
+			--target benchmark --suite $(SUITE)
+
+export-quartus: benchmark-verilog
+	$(PYTHON) tools/export_quartus.py --bsc $(BSC) \
+		--bdir $(BENCHMARK_DIR) --output $(RTL_BUNDLE)
+
+timing-iteration:
+	$(PYTHON) tools/timing_iteration.py --bsc $(BSC) \
+		--family "$(QUARTUS_FAMILY)" --device $(QUARTUS_DEVICE)
+
 YOSYS ?= yosys
 TOP := mkTestM3
 TOP_FILE := tb/TestM3.bsv

@@ -26,6 +26,15 @@ QUARTUS_SEED ?= 1
 TIMING_RUN_ROOT ?= build/timing-iterations
 TIMING_SCOPE ?= core
 
+.PHONY: test-divide
+test-divide: preflight
+	mkdir -p build/divide
+	$(BSC) $(BSC_FLAGS) -sim -p $(BSC_PATH) -bdir build/divide \
+		-simdir build/divide -info-dir build/divide -g mkTestRxRqDivide tb/TestRxRqDivide.bsv
+	$(BSC) -sim -p $(BSC_PATH) -bdir build/divide -simdir build/divide \
+		-e mkTestRxRqDivide -o build/divide/test-divide
+	build/divide/test-divide
+
 .PHONY: quartus-verilog quartus-fit test-quartus
 quartus-verilog: preflight
 	$(MAKE) verilog TOP=mkRxRqQuartusTop TOP_FILE=src/RxRqQuartusTop.bsv \

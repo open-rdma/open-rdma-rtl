@@ -23,7 +23,8 @@ typedef struct {
     Bit#(32) value;
 } RxOrderedEntry deriving(Bits, Eq, FShow);
 
-// 入口各级只保存静态配置；lastBarrier 与容量必须在最终提交时检查。
+// Address stages retain static configuration. Final admission owns one token;
+// barrier state cannot change until it commits, while capacity is checked live.
 typedef struct {
     RxOrderedFlagIngress flag;
     RxQpConfig cfg;
@@ -67,6 +68,9 @@ typedef struct {
     Bool allowed;
     Bit#(64) physical;
 } RxOrderedAdmission deriving(Bits, Eq, FShow);
+
+typedef enum { ORDER_ADMISSION_IDLE, ORDER_ADMISSION_SELECTED, ORDER_ADMISSION_CHECKED }
+    RxOrderedAdmissionPhase deriving(Bits, Eq, FShow);
 
 // The sign of a modular 24-bit subtraction needs only the low-bit borrow.
 // Compare three small slices in parallel instead of propagating a 24-bit carry.
@@ -156,6 +160,11 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
     FIFOF#(RxOrderedAddressLow) addressLowQ <- mkSizedFIFOF(2);
     FIFOF#(RxOrderedCheckedAddress) checkedQ <- mkSizedFIFOF(2);
     FIFOF#(RxOrderedAdmission) admissionQ <- mkSizedFIFOF(2);
+    Reg#(RxOrderedAdmissionPhase) admissionPhase <- mkReg(ORDER_ADMISSION_IDLE);
+    Reg#(RxOrderedAdmission) pendingAdmission <- mkRegU;
+    Reg#(TxPsn) admissionBarrier <- mkRegU;
+    Reg#(Bool) admissionBarrierValid <- mkRegU;
+    Reg#(Bool) admissionOrdered <- mkRegU;
 
     Reg#(RxGlobalSeq) expectedRetire <- mkReg(0);
     Reg#(RxOrderedSeq) nextOrderedSeq <- mkReg(0);
@@ -274,28 +283,45 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
         checkedQ.deq;
     endrule
 
-    let checked = admissionQ.first;
-    Bool addressFits = checked.allowed;
-    rule rejectInvalidAddress(running && !failed && !addressFits);
+    // Only this final transaction can update lastBarrier. A snapshot taken
+    // after reserving the head remains valid until commit, including stalls.
+    rule selectAdmission(running && !failed && admissionPhase == ORDER_ADMISSION_IDLE);
+        let value = admissionQ.first;
         admissionQ.deq;
+        pendingAdmission <= value;
+        admissionBarrier <= lastBarrier[value.qp];
+        admissionBarrierValid <= lastBarrierValid[value.qp];
+        admissionPhase <= ORDER_ADMISSION_SELECTED;
+    endrule
+    rule compareAdmissionBarrier(running && !failed
+            && admissionPhase == ORDER_ADMISSION_SELECTED);
+        admissionOrdered <= !admissionBarrierValid
+            || rxOrderedPsnAtOrAfter(pendingAdmission.flag.barrierPsn, admissionBarrier);
+        admissionPhase <= ORDER_ADMISSION_CHECKED;
+    endrule
+
+    let checked = pendingAdmission;
+    Bool addressFits = checked.allowed;
+    rule rejectInvalidAddress(running && !failed
+            && admissionPhase == ORDER_ADMISSION_CHECKED && !addressFits);
+        admissionPhase <= ORDER_ADMISSION_IDLE;
         recordError(RxError{qpn:checked.flag.qpn, psn:checked.flag.barrierPsn,
             code:RX_ORDERED_BAD_FLAG});
         failed <= True;
     endrule
 
     for (Integer i = 0; i < valueOf(RxQpCount); i = i + 1) begin
-        Bool ordered = !lastBarrierValid[i]
-            || rxOrderedPsnAtOrAfter(checked.flag.barrierPsn, lastBarrier[i]);
-        rule rejectInvalidOrder(running && !failed && addressFits
+        Bool ordered = admissionOrdered;
+        rule rejectInvalidOrder(running && !failed && admissionPhase == ORDER_ADMISSION_CHECKED && addressFits
                 && checked.qp == fromInteger(i) && !ordered);
-            admissionQ.deq;
+            admissionPhase <= ORDER_ADMISSION_IDLE;
             recordError(RxError{qpn:checked.flag.qpn, psn:checked.flag.barrierPsn,
                 code:RX_ORDERED_BAD_FLAG});
             failed <= True;
         endrule
-        rule admitOrderedFlag(running && !failed && addressFits
+        rule admitOrderedFlag(running && !failed && admissionPhase == ORDER_ADMISSION_CHECKED && addressFits
                 && checked.qp == fromInteger(i) && ordered && orderedQ[i].notFull);
-            admissionQ.deq;
+            admissionPhase <= ORDER_ADMISSION_IDLE;
             orderedQ[i].enq(RxOrderedEntry{orderedSeq:nextOrderedSeq,
                 qpn:checked.flag.qpn, barrierPsn:checked.flag.barrierPsn,
                 dmaAddr:truncate(checked.physical), value:checked.flag.value});
@@ -303,9 +329,9 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
             lastBarrierValid[i] <= True;
             nextOrderedSeq <= rxOrderedIncrement(nextOrderedSeq);
         endrule
-        rule rejectOrderedOverflow(running && !failed && addressFits
+        rule rejectOrderedOverflow(running && !failed && admissionPhase == ORDER_ADMISSION_CHECKED && addressFits
                 && checked.qp == fromInteger(i) && ordered && !orderedQ[i].notFull);
-            admissionQ.deq;
+            admissionPhase <= ORDER_ADMISSION_IDLE;
             recordError(RxError{qpn:checked.flag.qpn, psn:checked.flag.barrierPsn,
                 code:RX_ORDERED_QUEUE_FULL});
             failed <= True;

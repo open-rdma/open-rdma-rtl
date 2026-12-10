@@ -101,60 +101,68 @@ make production-rx-verilog
 
 short matrix 包含 M4 6 例、M5 3 例、M6 8 例、M7 5 例、M8 9 例、RxTop 5 例和 current TX→RX loopback 1 例，共 37 例。long matrix 在 M6 增加固定 seed `0x52444D41` 的 reorder/lane-mix 场景，共 38 例。实际执行结果见 `RX_VALIDATION.md`。
 
-## 整条 RX 的 Quartus 400 MHz 迭代
+## 整条 RX 的 Quartus 400/450 MHz 迭代
 
-`integrations/rx` 的 `timing-iteration` 使用生产 `mkRxTop`，直接连接 M4–M8，
-不是五个子模块 timing wrapper 的拼接。需要 Quartus Pro、完整器件支持、BSC、
-cocotb 2、支持 `--timing` 的 Verilator 5，以及 Icarus。工具必须在 PATH 中；
-`PYTHON` 和 `BSC` 可显式指定。
+`integrations/rx` 使用生产 `mkRxTop` 连接 M4–M8，不是子模块 timing wrapper 的拼接。
+需要 Quartus Pro 25.1、完整器件支持、BSC、cocotb 2、Verilator 5 和 Icarus。
+
+**2026-12-10 气泡优化后最终选定：450 MHz 通过，setup +0.021 ns，hold 0.000 ns，
+最低 Fmax / Restricted Fmax 均为 454.34 MHz。期望 +0.3 ns setup 未达到，短差 0.279 ns。**
+
+- [最新完整报告](report/rx-resource-timing-latest.md)
+- [选定 Quartus 工程](integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/project/rx_core_450mhz.qpf)
+- [最终机器结果](integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/result.json)
+- [逻辑/RAM 保留审计](integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/retention_audit/result.json)
+
+从仓库根目录复现选定配置（默认目标仍为400 MHz，450 MHz须显式指定）：
 
 ```bash
 export PATH="$HOME/.local/opt/rdma-sim/bin:$PATH"
 make -C integrations/rx timing-iteration \
   PYTHON="$HOME/.venvs/rdma-cocotb2/bin/python" \
   BSC="$HOME/.local/opt/bsc-2025.01.1/bin/bsc" \
-  QUARTUS_FAMILY="Agilex 7" QUARTUS_DEVICE=AGIB027R29A1E2VC
+  QUARTUS_FAMILY="Agilex 7" QUARTUS_DEVICE=AGIB027R29A1E2VC \
+  QUARTUS_TARGET_MHZ=450 QUARTUS_SEED=2 \
+  SETUP_MARGIN_NS=0.3 FIT_MARGIN_NS=0.15 LOGIC_FIFO_PROFILE=rx-control
 ```
 
-每次调用创建新的 `integrations/rx/build/timing-iterations/<timestamp-id>/`，
-保存源码及 SHA256、工作区 diff、可移动 RTL bundle、功能回归 XML、Quartus 工程、
-布局布线日志、各工作角的时序报告和 `result.json`。流水线先运行自动化自测和 preflight，
-再导出生产 RTL，对同一 bundle 加载 Altera RAM 功能模型，在 Icarus 中运行 5 个 RX 用例；
-Verilator 和 Icarus 另各运行现有 RX Top 与 TX→RX loopback 集成回归，
-最后执行 synthesis、fit 和 STA。厂商模型在当前 Verilator 工具链中存在 C++ 编译兼容性问题，
-因此不能声称 Quartus RAM bundle 已通过 Verilator；Verilator 集成回归使用 BSC 通用 RAM 模型。
+`QUARTUS_TARGET_MHZ` 是实际签核目标，周期向下量化到1 ps，450 MHz使用2.222 ns；
+`FIT_MARGIN_NS` 仅将Fitter周期收紧，本配置为2.072 ns，fit后切回真实2.222 ns进行STA及GUI报告；
+`SETUP_MARGIN_NS` 是单独记录的期望余量，不会把未达成目标伪装成通过。
+应同时查看 `passed`、`setup_margin_goal_met` 和 `setup_margin_shortfall_ns`。
 
-时钟为 2.500 ns。仅最外层虚拟引脚路径排除，所有输入、输出均有边界寄存器，
-模块内部及 M4–M8 模块间寄存器路径不做 false-path 或 multicycle 放宽。
-检查所有可用工作角的 setup、hold、recovery、removal、最小脉宽、Fmax/Restricted Fmax，
-以及未约束路径、各模块寄存器保留情况、M4/M6 RAM 映射、Signoff Design Assistant
-High 违规/waived 计数和 GUI Design Closure Summary。另对 M4 核心运行两种仿真器各 10 项测试。
+每轮保存源码快照/指纹、RTL manifest及SHA256、功能XML、Quartus工程和各工作角报告。
+依次运行自动化测试23项、preflight、仲裁22,528种组合穷举、radix-4商/余数2,228,224组对照，
+两种仿真器各M4 10项、M6 long16项、M7 11项、M8 13项、RX Top 5项、TX→RX loopback 1项，
+以及实际厂商RAM bundle的Icarus 5项，最后执行synthesis、fit和全工作角STA。
+普通入口重新执行测试；最终物理对照明确复用同一已验证源码/RTL/XML，未冒充重跑。
+厂商RAM模型存在Verilator C++兼容性问题，Verilator集成回归使用BSC通用模型。
 
-这是 **registered-boundary out-of-context 内部时序验证**，不是板级 I/O 签核：
-未指定板级时钟引脚、MAC/PCIe I/O delay 或 Reset Release IP 集成。
-外层采样壳仅供时序测量，不是协议保持的 BSV ready/enable 适配器；
-功能回归针对壳内未经改写的生产 `mkRxTop`。`result.json` 只有在功能、全部时序、
-Signoff High 规则及 GUI Design Closure 门禁通过时才为 `state=passed`；这仍不是板级签核。
-Elaborated/Synthesized 阶段的 Reset Release IP 问题另存于 `earlier_stage_findings`，不隐藏。
-退出码 2 表示时序或设计规则未通过，1 表示流程错误；修改后重新运行，旧轮次不覆盖。
+全部内部及模块间寄存器路径参与签核，不增加内部false-path或multicycle放宽。
+检查setup/hold、recovery/removal、最小脉宽、普通/Restricted Fmax、UCP、约束完整性、
+M4/M6存储保留、Signoff High违规/waived计数和GUI Design Closure。
+RX指纹不包含未被RX测试/helper导入的Retx专用Python包，并有静态依赖测试防止范围失效；
+实际RX RTL、测试和公共依赖仍校验，原始失败轮次不改写。
 
-2026-12-01 最新通过轮次为：
-`integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/result.json`。
-`timing_passed`、`design_assistant_passed`、`design_closure_passed` 均为 true，
-源码指纹未变。Quartus Pro 25.1，器件 `AGIB027R29A1E2VC`，5 个工作角最低普通/Restricted
-Fmax 均为 **400.32 MHz**；最差 setup、hold 均为 **+0.002 ns**，最小脉宽 **+0.595 ns**。
-CDC-50006 / CDC-50007 均为 0，waived 均为 0；GUI Design Closure 为 Pass，
-Design Assistant Summary 仍有板级 CLK 引脚未指定等 Medium/Low 提示。
-M4 八个 1040×256 payload M20K bank、M6 64×217 pending packet M20K 均保留。
-功能门禁：仲裁器 22,528 种组合穷举、两种仿真器各 M4 10/10、RX Top 5/5、
-TX→RX loopback 1/1，以及实际厂商 RAM bundle 的 Icarus 5/5；自动化单元测试 14/14。
+`rx-control` 只为12个M4小队列和4个M7 completion FIFO选择参数/行为相同的logic变体，
+不改BSC安装库、不全局替换FIFO、不减少公开队列深度；替换可逆及原始/导出哈希均记录。
+最终保留8个1040×256 payload bank、M6 pending M20K、四lane及四QP ordered queue。
+新增分配/释放、写入、读响应/completion和admission流水改变延迟与反压，
+错误合并最多每两拍一个事件；本次没有重新测量端到端吞吐率，不宣称吞吐率同比提升。
 
-旧轮次 `20261201-004455-5f06ec` 只有时序通过，存在 CDC High，GUI Design Closure 为 Fail；
-历史 `passed=true` 是旧验收器漏检的结果，不能作为完整 Design Closure 通过依据。
-后续修正了 16 组 OOC 测量总线的同步器识别，并对 M4 读请求分级、generation 反馈局部化，
-恢复了 CDC 清零条件下的 400 MHz。全局 FIFO 逻辑映射实验未被保留为默认方案。
-完整轮次、资源、GUI 验证与剩余限制见 `report/rx-m4-m8-quartus-validation.md`。
-**时序余量极小，不保证其他 seed、RTL 改动或板级集成后仍通过**，每次集成后须重新运行。
+气泡优化测量：M7输出启动间隔由7.0降至1.0 cycle/beat，首个读响应前在途请求由1增至8；
+M6 500B消息admission由44降至31拍，4B小消息仍为18拍。这是模块级模型周期，不是线速实测。
+M6全局单事务和M7每lane单packet active仍然存在。
+
+这是 **registered-boundary OOC内部时序**，不是板级签核。GUI Design Closure为Pass，
+但Signoff仍有CLK引脚未指定等Medium/Low提示；Elaborated/Synthesized阶段的Reset Release IP
+问题保存在 `earlier_stage_findings`，没有隐藏或waiver。未验证真实MAC/PCIe时钟、板级I/O delay、
+复位释放、Assembler、下载或硬件测频。最差hold余量为0.000 ns，后续集成必须重新验证。
+
+脚本退出码：0=功能/频率/Signoff及GUI门禁通过，2=时序或设计规则失败，1=流程失败。
+期望余量单独报告；`state=passed` 不代表+0.3 ns目标一定达成。
+早期400 MHz通过轮次保留于 [400 MHz阶段历史报告](report/rx-m4-m8-quartus-validation.md)；
+旧 `20261201-004455-5f06ec` 的历史passed漏检了CDC High，不作为完整Design Closure通过依据。
 
 ## DMA adapter 契约
 

@@ -1,250 +1,265 @@
-# RX M4–M8 最新资源与时序报告
+# RX M4–M8 气泡优化后的最新资源与时序报告
 
-- 验证日期：2026-12-01。
-- 对象：完整生产 RX 链路 M4–M8，而非各子模块独立结果的汇总。
-- 通过轮次：`20261201-104431-5eb3bc`。
-- 数据来源：本轮布局布线后的 Fitter、全部工作角 STA、Signoff Design Assistant 及自动验收结果。
-- 生成报告时已复核：当前构建输入的源码指纹、导出 RTL SHA256 与本轮归档一致。本报告没有重新执行编译。
+- 验证日期：2026-12-10。
+- 对象：完整生产 RX 链路 M4–M8，生产 DUT 为 `mkRxTop`，不是五个子模块结果拼接。
+- 最终选定轮次：**`20261210-173036-physical-bd7de4`**。
+- 最终配置：**seed 2，Fitter 收紧 0.15 ns，实际签核目标 450 MHz**。
+- 功能回归参考：[完整回归轮次 `20261210-121924-2687b4`](../integrations/rx/build/timing-iterations/20261210-121924-2687b4/result.json)。最终物理对照使用完全相同的源码与导出 RTL，复用测试证据，没有冒充重新执行。
 
-## 1. 结论摘要
+## 1. 结论
 
-**整条 RX 链路在 Agilex 7 / AGIB027R29A1E2VC 上，通过 400 MHz OOC 内部时序验证；Timing Analyzer 的 Design Closure Summary 为 Pass。**
+**完整 RX 在 Agilex 7 / AGIB027R29A1E2VC 上通过 450 MHz OOC 内部时序及 Timing Analyzer Design Closure。最终最差 setup 余量为 +0.021 ns，未达到期望 +0.3 ns，还差 0.279 ns。**
 
-| 指标 | 最新结果 |
+| 验收项 | 最终结果 |
 |---|---|
 | Fitter | Successful |
-| 时钟约束 | 2.500 ns / 400 MHz |
-| 最低 Fmax / Restricted Fmax | **400.32 / 400.32 MHz** |
-| 最差 Setup Slack | **+0.002 ns** |
-| 最差 Hold Slack | **+0.002 ns** |
-| 最差 Minimum Pulse Width Slack | **+0.595 ns** |
+| 实际签核周期 | **2.222 ns**，TimeQuest 显示约 450.05 MHz；比理想 450 MHz 周期略严格 |
+| 最低 Fmax / Restricted Fmax | **454.34 / 454.34 MHz** |
+| 全工作角最差 Setup Slack | **+0.021 ns** |
+| 全工作角最差 Hold Slack | **0.000 ns** |
+| 最差 Minimum Pulse Width Slack | **+0.370 ns** |
 | Timing Closure / Design Closure Summary | **Pass / Pass** |
-| Signoff 全部 High 规则 | **违规 0，waived 0** |
 | CDC-50006 / CDC-50007 | **均为 0 违规、0 waiver** |
+| Signoff 全部 High 规则 | **违规及 waived 计数均为 0** |
 | check_timing / 未约束路径 | 所有检查计数均为 0 |
-| 自动验收 | `state=passed`，`problems=[]` |
+| 自动结果 | `state=passed`，`passed=true`，`problems=[]` |
+| +0.3 ns setup 目标 | **未达到**：`setup_margin_goal_met=false`，shortfall=0.279 ns |
+| 关键逻辑/RAM 保留复核 | 通过；未发现关键结构被误裁剪的证据 |
 
-**边界：这是芯片内部 registered-boundary out-of-context 验证，不是板级 I/O 签核、下载验证或硬件测频。最差 setup/hold 余量仅约 2 ps，后续 RTL、seed 或系统集成变化后必须重新编译验证。**
+**验证边界：registered-boundary out-of-context 内部时序，不是板级 I/O 签核、FPGA 下载或硬件测频，也不是完整 TX+RX+Retx NIC 集成时序。** Hold 余量仍很小；后续 RTL、seed、工具或系统集成变化后必须重新签核。
 
-## 2. 工程与编译配置
+## 2. 气泡优化效果与测量边界
+
+基线与优化版使用当前相同 BFM：基线为 2026-12-02 通过版本中归档的 M6/M7 模块，优化版为 2026-12-10 模块。
+
+| 指标 | 优化前基线 | 优化后 | 说明 |
+|---|---:|---:|---|
+| M7 首个读响应返回前的已发请求数 | 1 | **8** | 有界多读，不再等待前一响应才发下一请求 |
+| M7 请求平均启动间隔 | 7.1905 cycles | **1.1429 cycles** | 64-beat 独立请求/响应/输出线程测试 |
+| M7 payload 输出平均启动间隔 | 7.0000 cycles | **1.0000 cycle** | 相同 BFM 开销下测得 |
+| M6 500 B 新消息输入接受到 commit | 44 cycles | **31 cycles** | 无反压；packet count 除法由 26 拍降为 13 拍 |
+| M6 4 B 小消息输入接受到 commit | 18 cycles | **18 cycles** | 本来不需要进入除法段 |
+
+原始记录：[基线测量](../integrations/rx/build/bubble-reference/20261210-122703/result.json)、[M7 优化测量](../integrations/rx/build/timing-iterations/20261210-121924-2687b4/test-m7-core-verilator.log)、[M6 优化测量](../integrations/rx/build/timing-iterations/20261210-121924-2687b4/test-m6-core-verilator.log)。
+
+这些是**模块级模型周期测量**，不是整网卡实测吞吐率。M7 仍为每 lane 单 packet active，需等待 completion 才能处理下一包；M6 仍为全局单事务状态机。本轮没有消除这两个限制，也没有测端到端线速。
+
+## 3. 工程与约束
 
 | 项目 | 配置 |
 |---|---|
-| FPGA Family | Agilex 7 |
-| FPGA Device | AGIB027R29A1E2VC |
+| Family / Device | Agilex 7 / AGIB027R29A1E2VC |
 | Quartus | Prime Pro 25.1.0 Build 129，Patch 0.36 |
-| 生产核心 | `mkRxTop`，完整连接 M4–M8 |
-| 测量顶层 | `rx_core_benchmark` |
-| 时钟 | `rx_clk`，周期 2.500 ns |
-| Snapshot | 布局布线后的 final |
-| 优化模式 | HIGH PERFORMANCE EFFORT |
-| 并行处理器 | 8 |
+| 生产核心 / 测量顶层 | `mkRxTop` / `rx_core_benchmark` |
+| 时钟 | 单时钟 `rx_clk` |
+| 目标 / 理想周期 | 450 MHz / 2.222222… ns |
+| 实际 SDC 周期 | **2.222 ns**：适配 Quartus 1 ps 精度，向下取整，不放宽目标 |
+| Fitter 周期 | **2.072 ns**，比实际签核周期收紧 0.15 ns |
+| Signoff 周期 | **2.222 ns** |
+| Seed | **2** |
+| 优化 / 并行度 | HIGH PERFORMANCE EFFORT / 8 |
 | Timing Models / Device Status | Final / Preliminary |
-| 编译阶段 | Synthesis → Fitter → STA；未执行 Assembler/下载 |
 
-所有数据、配置、DMA 回应和反压接口保持动态。仅最外层虚拟引脚路径排除；M4–M8 内部及模块间寄存器路径没有 false-path 或 multicycle 放宽。外层测量壳不是协议保持的 BSV ready/enable 适配器，不能直接作为板级接口。
+Fitter 使用更紧的独立约束优化布局；fit 完成后，工程自动切回真实 450 MHz SDC，再生成标准 STA、全工作角报告及 GUI Design Closure。最终 QSF 只引用实际签核 SDC，不把收紧量当作实测余量。
 
-## 3. 最终资源消耗
+仅 virtual input→首级寄存器、末级寄存器→virtual output 路径被排除；所有内部及模块间寄存器路径均参与检查，未添加内部 false-path 或 multicycle 放宽。配置、四路数据、DMA 回应与反压信号保持动态。
 
-以下采用 **Fitter 最终实现数值**，不是综合估计值。
+## 4. 最终资源：Fitter 数值
 
 | 资源 | 使用量 | 器件容量 | 报告占比 |
 |---|---:|---:|---:|
-| Logic utilization，ALMs needed | **63,997** | 912,800 | **7%** |
-| Dedicated logic registers | **139,944** | — | — |
-| Total block memory bits | **2,243,756 bit** | 271,810,560 bit | **<1%** |
-| M20K blocks | **775** | 13,272 | **6%** |
+| Logic utilization，ALMs needed | **70,036** | 912,800 | **8%** |
+| Dedicated logic registers | **176,495** | — | — |
+| Total block memory bits | **2,234,604 bit** | 271,810,560 bit | **<1%** |
+| M20K blocks | **707** | 13,272 | **5%** |
 | DSP blocks | **0** | 8,528 | 0% |
 | PLLs | **0** | 36 | 0% |
 | 物理引脚 | **1** | 1,040 | <1% |
 | ALMs containing virtual pins | **2,794** | — | <1% |
 
-说明：
+资源含外层测量寄存器、虚拟引脚及物理复制/retiming 开销，不是纯核心成本；不能简单减去 2,794 得到精确 core-only 利用率。`get_registers` 节点集合不等同于 Fitter Dedicated logic registers，不能混用或直接相加。
 
-- 数值包含测量边界和虚拟引脚相关开销，不是扣除封装后的纯核心成本；不能简单减去 2,794 后宣称得到精确 core-only 资源。
-- 物理引脚只有 CLK，其余测量接口为 virtual pin。
-- `get_registers` 集合数量与 Fitter 的 Dedicated logic registers 不是同一口径，本表只使用后者。
+### 气泡优化的资源代价
 
-### 3.1 关键存储映射
+| 指标 | 优化前 450 MHz 版本 | 气泡优化后最终版本 | 变化 |
+|---|---:|---:|---:|
+| ALMs | 67,741 | **70,036** | +2,295 |
+| 逻辑寄存器 | 166,267 | **176,495** | +10,228 |
+| M20K | 699 | **707** | +8 |
+| Block memory bits | 2,233,100 | **2,234,604** | +1,504 |
+| 最低 Fmax | 471.92 MHz | **454.34 MHz** | −17.58 MHz |
+| 最差 setup | +0.103 ns | **+0.021 ns** | −0.082 ns |
 
-| 存储 | 实现情况 |
-|---|---|
-| M4 payload | 四 lane，每 lane even/odd 两个逻辑 bank，共 **8 个 1040×256 bank**，均为 M20K |
-| M6 pending packet | 逻辑维度 **64×217**，实际有效字段优化后为 **64×207**，使用 **6 个 M20K** |
-| 存储保留检查 | 通过，未因常量化或未连接而裁剪关键 bank |
+差值包含多读 metadata/token 缓冲、流水、物理复制、retiming 和布局变化，不能全部归因于单项修改。最终 seed 2 比同 RTL 的 seed 1 基线找回约 15 ps setup，但仍低于优化前版本的余量。
 
-### 3.2 与此前实现的资源对比
+### 关键存储
 
-| 轮次 | ALMs | 逻辑寄存器 | M20K | 最低 Fmax | 验证结论 |
-|---|---:|---:|---:|---:|---|
-| 初始 `000408-baseline` | 68,544 | 123,326 | 769 | 292.23 MHz | 时序失败 |
-| 旧轮次 `004455-5f06ec` | 61,526 | 135,865 | 775 | 400.16 MHz | 时序通过，但 CDC High 未清、Design Closure Fail |
-| **最新 `104431-5eb3bc`** | **63,997** | **139,944** | **775** | **400.32 MHz** | **时序、Signoff High 门禁和 GUI Design Closure 均通过** |
+- M4：4 lane × even/odd，**8 个 bank 的实际实现均为 1040×256，合计 208 个 M20K**，没有缩窄 payload 数据。
+- M6 pending packet：逻辑 **64×217**，有效字段优化后 **64×207**，**6 个 M20K**；opcode/ECN 在 M6 后续无消费者，不是 payload 位宽减少。
+- 16 个小 FIFO 使用参数、行为相同的 logic 变体：M4 的 4×`wireQ/inQ/releaseQ`，以及 M7 的 4×`completionQ`。公开队列深度没有因此缩小；其他 FIFO 和 payload RAM 不作全局 logic 映射。
 
-相对旧 400.16 MHz 轮次，最终 ALM 增加 2,471、寄存器增加 4,079，M20K 不变。差值包含流水线、复制、retiming 和布局变化，不能全部归因于某一个 RTL 修改。
+## 5. 全工作角时序
 
-## 4. 全工作角时序结果
+下表为包含外层采样寄存器的 `all_internal` 结果，`core_internal` 另行检查也通过。Slack 单位为 ns。
 
-下表为包含外层采样寄存器的 `all_internal` 路径组；生产 `core_internal` 路径组另行检查也全部通过。数值单位除频率外均为 ns。
-
-| 工作角 | Fmax，MHz | Restricted Fmax，MHz | Setup Slack | Hold Slack | Min Pulse Width Slack |
+| 工作角 | Fmax，MHz | Restricted Fmax，MHz | Setup | Hold | Min pulse width |
 |---|---:|---:|---:|---:|---:|
-| Slow vid2 100°C | **400.32** | **400.32** | **+0.002** | +0.020 | +0.635 |
-| Slow vid2b 100°C | 402.09 | 402.09 | +0.013 | +0.032 | **+0.595** |
-| Fast vid2a 0°C | 522.19 | 522.19 | +0.585 | +0.003 | +0.809 |
-| Fast vid2a 100°C | 481.46 | 481.46 | +0.423 | +0.005 | +0.785 |
-| Fast vid2 100°C | 477.10 | 477.10 | +0.404 | **+0.002** | +0.784 |
+| Slow vid2 100°C | **454.34** | **454.34** | **+0.021** | +0.021 | **+0.370** |
+| Slow vid2b 100°C | 455.17 | 455.17 | +0.025 | +0.025 | +0.370 |
+| Fast vid2a 0°C | 598.44 | 598.44 | +0.551 | **0.000** | +0.679 |
+| Fast vid2a 100°C | 542.01 | 542.01 | +0.377 | +0.002 | +0.645 |
+| Fast vid2 100°C | 540.83 | 540.83 | +0.373 | 0.000 | +0.642 |
 
-- 全部工作角 setup、hold 均无负 slack。
-- 普通和 Restricted Fmax 均不低于 400 MHz。
-- Recovery/removal 无适用路径，报告为 N/A / Not Found，不能表述为某个数值 slack 通过。
-- check_timing 所有计数为零，包括 no_clock、multiple_clock、no_input_delay、no_output_delay、loops、unsupported_latches 等。
-- 未约束时钟、输入/输出及相关路径的 setup/hold 计数均为零。此结论不意味着外层虚拟 I/O 已完成板级签核。
+所有工作角 setup/hold 均无负 slack，普通和 Restricted Fmax 均高于 450 MHz。Recovery/removal 无适用路径，记为 N/A / Not Found，不表述为数值 slack 通过。
 
-### 4.1 最差 Setup 路径
+最差 setup 路径：
 
 ```text
-工作角：Slow vid2 100C Model
-From：dut|buffer_lanes_2_inQ|arr_rtl_0|auto_generated|altera_syncram_impl1|ram_block2a8~reg0
-To：  dut|buffer_lanes_2_active~RTMDUPLICATE_Duplicate_102
-Slack：+0.002 ns
+Corner: Slow vid2 100C Model
+From: boundary_EN_configureEpoch
+To:   dut|dma_lanes_1|failed
+Slack: +0.021 ns
 ```
 
-### 4.2 最差 Hold 路径
+最差 hold 路径：
 
 ```text
-工作角：Fast vid2 100C Model
-From：dut|buffer_lanes_3_currentGeneration[3]
-To：  dut|buffer_lanes_3_currentGeneration[3]~BLOCK_INPUT_MUX_PASSTHROUGH_X201_Y197_N0_I53_dff
-Slack：+0.002 ns
+Corner: Fast vid2a 0C Model
+From: dut|ordered_offsetQ|data0_reg[328]
+To:   dut|ordered_offsetQ|data0_reg[328]~BLOCK_INPUT_MUX_PASSTHROUGH_X219_Y119_N0_I43_dff
+Slack: 0.000 ns
 ```
 
-## 5. Design Assistant 与剩余限制
+## 6. 本轮记录与物理对照
 
-### 5.1 Signoff 结果
+| 运行 | 目录 | 结果 |
+|---|---|---|
+| 气泡优化 RTL 基线 | `20261210-121924-2687b4` | 450 MHz 通过，Fmax 451.26 MHz，setup +0.006 ns；完整功能回归 |
+| **最终选定** | **`20261210-173036-physical-bd7de4`** | **seed 2 / 收紧 0.15 ns；Fmax 454.34 MHz，setup +0.021 ns** |
+| 另一物理对照 | `20261210-173232-physical-8d7a9c` | seed 1 / 收紧 0.3 ns；Fmax 450.65 MHz，setup +0.003 ns，未选 |
 
-- CDC-50006：**0 violations / 0 waived**。
-- CDC-50007：**0 violations / 0 waived**。
-- Signoff 所有 High 规则的违规数及 waived 数均为零。
-- GUI Design Closure Summary：**Pass**。
-- GUI Design Assistant Summary：**Medium Severity Violations**，不是零警告。
+两次物理对照的源码与 RTL 哈希完全一致，仅布局参数不同。更早的若干对照启动在元数据/路径映射阶段退出，未进入 Quartus，不计作有效时序轮次。
 
-保留的 Signoff 提示：
+最终选定轮次的 Quartus 日志：Synthesis **2分06秒**，Fitter 约 **25分钟**，标准 STA 与全工作角提取通过；精确阶段时间以 `quartus-compile.log` 和 `timing-report.log` 为准。物理对照复用功能 XML，未重新执行功能测试。
 
-| 规则 | 等级 | 数量 | 含义 |
-|---|---|---:|---|
-| FLP-10501 | Medium | 1 | CLK 尚未根据实际板卡指定物理引脚 |
-| CDC-50101 | Low | 30 | 外层其余同域 false-path 测量信号的同步器识别提示 |
-| TMC-20602 | Low | 6 | 寄存器到时序端点的布局压力提示 |
+## 7. 已采用的实现修改及取舍
 
-没有关闭 CDC 检查规则，也没有使用 waiver。仅对确认属于 OOC 测量壳的 16 组输入总线修正同步器识别；不涉及生产核心和复位采样器。
+- M4：最低空槽选择/generation 读取和释放校验分级；payload 写入先寄存，帧描述符随最后一个 RAM 写请求提交；入口错误增加局部缓冲；header 由 SOF 明确定义，不再进行冗余 reset/EOF 清零。
+- M6：packet count 改为 radix-4 restoring division，寄存器保存 denominator multiples，13 拍完成；商/余数经过 **2,228,224 组**参考对照。
+- M7：增加 8 项 read metadata credit，使多个读请求独立在途；每项保存 wordIndex、alignment、BE、SOP/EOP。完整保留 tag/wordIndex/valid 校验、512-bit 拼接窗口和异常处理。
+- M7：completion 的完整 64-bit globalSeq、epoch/lane/success 校验分级；异常相对新包启动优先处理。
+- M8：最终 admission 单事务持有 barrier 快照，分级比较；队列容量仍在实际提交时检查。
+- RX 顶层：错误仲裁选择寄存，反压时保持 source head 和 one-hot grant，实际合并时才推进公平优先级。
+- 局部实现：16 个小 FIFO 选用相同行为/参数的 logic 变体，不改 BSC 安装库，不作全局 FIFO 映射。
 
-### 5.2 不能宣称板级设计已签核
+**取舍必须明确：** 多读和流水改变延迟、在途缓冲及反压时刻，增加资源并降低部分时序余量；不能把启动间隔改善直接宣称为整链吞吐率同比提升。M6 单事务与 M7 单 packet active 仍然存在。
 
-其他阶段仍有：
+## 8. 功能和来源验证
 
-- Elaborated：**RES-10204，High / 1**，缺少 Reset Release IP。
-- Synthesized：**RES-30134，Medium / 5,000+**，寄存器不可从 Reset Release IP 到达；数量为报告截断下限。
-- 时钟不确定性器件特性仍有 preliminary 提示；Fitter 的 Timing Models 为 Final，但 Device Status 为 Preliminary。
+完整功能参考轮次实际执行：
 
-这些问题在最终 result.json 的 `design_assistant.earlier_stage_findings` 中保留，未隐藏。上板前必须结合实际引脚、时钟、接口 CDC 和复位架构完成集成，并重新验证。**Timing Analyzer 的 Design Closure Pass 不等于所有阶段 Design Assistant 零违规。**
+| 检查 | Verilator | Icarus |
+|---|---:|---:|
+| M4 核心 | 10/10 | 10/10 |
+| M6 核心 long | 16/16 | 16/16 |
+| M7 核心 | 11/11 | 11/11 |
+| M8 核心 | 13/13 | 13/13 |
+| RX Top | 5/5 | 5/5 |
+| TX→RX loopback | 1/1 | 1/1 |
+| 实际 Quartus RTL + 厂商 RAM 模型 | 未通过该工具兼容性验证 | 5/5 |
 
-## 6. 功能及流程验证
+- 共 **117 次 cocotb testcase 执行**，包括跨模拟器重复，不是 117 个独立场景；无 failure/error/skipped。
+- 仲裁穷举：**22,528/22,528**；radix-4 商/余数：**2,228,224/2,228,224**。
+- 自动化单元测试：**23/23**；preflight 与 `git diff --check` 通过。
+- M7 新增独立请求/响应/输出线程的启动间隔测试，以及有界反压测试；旧测试中“最多第五个响应”的串行假设已改为验证最终停住并保持头部稳定。
+- RX Top 包含 **48 个错误事件超过公共 32-entry FIFO 容量的反压/恢复**场景。
+- Verilator loopback 最初使用 GCC16/-Os 编译异常缓慢，后改用 **GCC11/-O0** 完成同一 RTL、同一测试，结果 1/1；这是仿真构建方式变化，不影响 Quartus 结果。
+- 最终物理对照复用参考轮次 XML 前核对源码、全部 RTL、厂商模型和 XML 哈希，`functional_evidence.mode=reused_exact_tested_RTL_NOT_rerun`。
+- Verilator 的模块/集成测试使用 BSC 通用 RAM 模型。当前厂商模型有 Verilator C++ 编译兼容性问题，不声称实际 Quartus RAM bundle 已通过 Verilator。
 
-| 验证项 | 结果 |
-|---|---:|
-| M4 核心，Verilator | 10/10 |
-| M4 核心，Icarus | 10/10 |
-| RX Top，Verilator / Icarus | 各 5/5 |
-| TX→RX loopback，Verilator / Icarus | 各 1/1 |
-| 实际 Quartus RAM bundle，Icarus + 厂商模型 | 5/5 |
-| error 仲裁穷举 | 22,528/22,528 |
-| 自动化单元测试 | 14/14 |
-| preflight、源码指纹、导出 RTL 哈希 | 通过 |
+## 9. 综合裁剪和逻辑保留复核
 
-各 cocotb suite 无失败、错误或跳过。Verilator 的集成回归使用 BSC 通用 RAM 模型；当前厂商 RAM 模型存在 Verilator C++ 编译兼容性问题，因此不声称实际 Quartus RAM bundle 通过 Verilator。
+**确实发生了正常 sweep；未发现关键模块、整条 lane、主要接口或 payload 存储被误裁空的证据。不是零 sweep，也不是形式等价证明。**
 
-## 7. 综合 sweep / 逻辑保留复核
-
-针对“是否因为逻辑被裁空才达到 400 MHz”，对最新通过轮次补做了源码/封装、综合裁剪表、Fitter RAM 表以及 post-fit 时序网表的只读检查，没有重新编译或修改生产 RTL。
-
-**结论：确实发生了正常综合优化；检查未发现整模块、整条 lane 或主要有效接口被误裁剪的证据。此结论不是“零 sweep”，也不是形式等价证明。**
-
-### 7.1 优化删除节点的完整计数
-
-综合 `Registers Removed During Synthesis` 表中的压缩范围展开后，与报告自报的 12,252 个节点完全对齐：
-
-| 原因 | 节点类型 | 数量 |
-|---|---|---:|
-| 常量 1 | Register | 54 |
-| 常量 0 | Register | 484 |
-| 等价寄存器合并 | Register | 4,014 |
-| 无扇出、无消费者 | Register | 7,455 |
-| 常量 0 | 生成 RAM 节点 | 121 |
-| 无扇出 | 生成 RAM 节点 | 124 |
-| **合计** | | **12,252** |
-
-245 条 RAM synthesized-away 消息对应生成 RAM 的位节点，不是删除了 245 个 M20K 或 245 个完整 RAM bank。Top Causes of Logic Optimized Away During Sweep 表只展示前 10 个根因，不能把它当成完整裁剪清单；本次另外扫描了完整删除表。
-
-### 7.2 保留与连通性证据
-
-| 检查 | 结果 |
+| 检查 | 最终结果 |
 |---|---|
-| 生产顶层接口封装 | 166 个端口信号逐项连接；2,239 位输入（含 CLK）、3,347 位输出；无 DUT 输入绑常量 |
-| 外层采样寄存器 | 应有 5,585 位，综合报告中的测量壳独占寄存器为 5,585，匹配 |
-| post-fit 主要输入总线 | 16/16 组存在边界寄存器及有效内部时序路径 |
-| post-fit 主要输出/状态接口 | 20/20 组存在来自核心的有效时序路径 |
-| 核心模块 | M4–M8 均有最终网表寄存器节点；M4/M5/M7 的四 lane 均保留 |
-| generation 状态 | 四 lane × 16 slot，共 64 组源名状态均在 post-fit 网表中找到 |
-| M4 payload | 八个 bank 的实现深度/宽度仍为 1040×256，共 208 个 M20K，无 payload 位宽裁剪 |
-| M7 队列 | 四路 admitted/payload/completion/completed 队列均保留；payloadQ 仍为 4×370 |
-| M8 队列 | 四个 QP 的 ordered queue 均保留 |
-| 构建来源 | 当前源码指纹、RTL manifest 哈希与原编译轮次一致 |
+| 顶层连接 | 166 个端口，输入 2,239 位（含 CLK）、输出 3,347 位，无 DUT 输入绑常量 |
+| 测量边界 | 5,585 位，与综合报告匹配 |
+| post-fit 接口活性 | 16/16 组主要输入、20/20 组输出/状态均有有效路径 |
+| lane / 状态 | M4–M8 均保留；M4/M5/M7 四 lane、64 组 generation 状态均在 |
+| 队列 | M7 六类队列 × 四 lane 共 24 组、M8 四个 QP ordered queue 均保留 |
+| RAM | 8 个 payload bank 完整 1040×256；M6 pending 64×217→64×207 有死字段依据 |
+| FIFO 特化 | 顶层及 M7 的类型替换可逆；logic 变体去掉模块改名/ramstyle 后与原 FIFO 逐字一致 |
+| 来源 | 当前 240 个 RX 范围文件、全部导出 RTL 哈希与本轮一致 |
 
-这里的寄存器节点包含 Hyper-Register、retiming/复制后的节点，不应作为 Fitter Dedicated logic registers 的替代数值，也不能将各模式计数相加作为资源利用率。
+完整删除表的压缩范围展开后，与自报 **14,229 个删除节点**完全对齐：常量1寄存器68、常量0寄存器522、等价合并寄存器4,207、无扇出寄存器9,183、生成 RAM 常量位125、无扇出 RAM 位124。RAM 位节点不是完整 M20K bank 数。
 
-### 7.3 重点裁剪的源码解释
+本轮没有运行综合前后形式等价或 post-fit 功能仿真。功能回归验证的是综合输入 RTL/厂商模型，新增 post-fit 审计验证结构与连通性；不能报告所有行为已获100%等价证明。
 
-- **M4 BRAM Port A 读响应适配器**：Port A 仅执行 `write=True, responseOnWrite=False`，没有读取该端口响应；其 DOA 寄存器和响应 FIFO 没有消费者，可被删除。存储本体和实际使用的 Port B 读取通路保留。
-- **M6 pending packet 217→207 bit**：去掉 packed bits143…152，恰为 opcode[152:145] 和 ECN[144:143]。这些字段已在 parser 阶段处理，M6 后续消费者不使用它们。这是死字段消除，不是声称 opcode/ECN 为常量；地址、长度、tag 等仍保留。
-- **M4/M7 readResponseQ 535→527 bit**：去掉 packed bits249…256，即 high[255:248]。512-bit 拼接窗口最多右移31字节并取256位，最高可选源位为503，即 high[247]；最后一个高字节不可能到达 payload。tag、wordIndex、valid 和所有可选数据位保留。
-- **M4 errorQ 53→27 bit**：生产者的 qpn/psn 为0，错误码只为0或6，常量传播可消除部分位。生成 RTL 中未指定/default 分支使剩余位宽大于真实变化信息量；不能把27位理解为27个语义可变位。
-- **M6 expectedBytes 高位**：它是 remaining 与一个13-bit packet limit 的最小值，所以 bits37…13 恒为0。packetLimitReg[7] 也可按所有 PMTU 编码证明为1；非法 PMTU 另有校验拒绝，不能错误地以“非法 PMTU 的 payload limit 必为0”作解释。
-- **Parser 广播配置寄存器**：相同输入、相同更新行为的副本被合并，不等于删掉其他三个 parser；四 lane 的数据路径、队列和有效路径均保留。
+## 10. 剩余设计规则及板级边界
 
-### 7.4 证明范围
+Signoff High/waived 全为0，Design Closure 为 Pass；Design Assistant Summary 仍为 **Medium Severity Violations**：
 
-既有功能回归运行的是综合输入 RTL/厂商 RAM 模型，而不是综合后或布局布线后的功能网表。本次新增的是 post-fit 结构和时序连通性检查，**尚未运行综合前后形式等价，也未运行 post-fit 功能仿真**。因此可报告“未发现错误裁剪证据、主要结构及通路保留”，不能报告“所有行为已获100%等价证明”。
+| 规则 | 等级 | 数量 |
+|---|---|---:|
+| FLP-10501，CLK 未按板卡指定物理引脚 | Medium | 1 |
+| CDC-50101，外层同域 false-path 测量信号的识别提示 | Low | 30 |
+| TMC-20602，端点布局压力提示 | Low | 8 |
+| LNT-30010，net 同时驱动 reset 与 clock enable | Low | 1 |
 
-复核原件：
+更早阶段仍有 **RES-10204（High / 1，缺少 Reset Release IP）**和 **RES-30134（Medium / 5,000+，reset reachability）**，均保存在 `earlier_stage_findings`，没有 waiver 或隐藏。器件时钟不确定性仍有 preliminary 提示。
 
-- [结构保留审计 result.json](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/retention_audit/result.json)
-- [完整裁剪明细 CSV](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/retention_audit/sweep_removals.csv)
-- [RAM 清单](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/retention_audit/ram_inventory.tsv)
-- [post-fit 接口活性检查](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/retention_audit/postfit/interface_liveness.tsv)
-- [post-fit 模块/lane/generation 状态清单](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/retention_audit/postfit/register_groups.tsv)
-- [可重复执行的只读审计 Tcl](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/retention_audit/audit_postfit.tcl)
+**Timing Analyzer 的 Design Closure Pass 不等于所有阶段零违规，更不是板级签核。** 上板前需要实际引脚、PLL/时钟、Reset Release IP、接口 CDC 和 I/O delay 约束。未执行 Assembler、下载 FPGA 或硬件测频。外层采样壳不是协议保持的 ready/enable 适配器，不能直接作为板级接口。
 
-## 8. 工程与原始报告
+## 11. 在 Quartus 中打开与复核
 
-最新 Quartus 工程：
-
-[rx_core_400mhz.qpf](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/project/rx_core_400mhz.qpf)
+打开 [最终选定工程 rx_core_450mhz.qpf](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/project/rx_core_450mhz.qpf)：
 
 ```text
-/home/ziheng/rdma-ji/open-rdma-rtl/integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/project/rx_core_400mhz.qpf
+/home/ziheng/rdma-ji/open-rdma-rtl/integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/project/rx_core_450mhz.qpf
 ```
+
+确认窗口标题包含 `20261210-173036-physical-bd7de4`，不要刷新旧工程来判断新结果。
+
+- Compilation Report → Fitter Summary / Resource Usage / RAM Summary：核对第4节资源。
+- Tools → Timing Analyzer → Design Closure Summary：Pass；Design Assistant Summary 为 Medium。
+- Fmax Summary：最低 454.34 MHz；Setup Summary：+0.021 ns；Hold Summary：0.000 ns。
+- Operating Conditions：核对全部5个工作角，使用 post-fit/final snapshot。
+- 查看既有结果无需重编译；保留整轮目录，不要只搬 QPF/QSF。
+
+## 12. 复现命令
+
+从仓库根目录执行，默认目标仍为400 MHz，用显式参数复现选定的450 MHz配置：
+
+```bash
+export PATH="$HOME/.local/opt/rdma-sim/bin:$PATH"
+make -C integrations/rx timing-iteration \
+  PYTHON="$HOME/.venvs/rdma-cocotb2/bin/python" \
+  BSC="$HOME/.local/opt/bsc-2025.01.1/bin/bsc" \
+  QUARTUS_FAMILY="Agilex 7" QUARTUS_DEVICE=AGIB027R29A1E2VC \
+  QUARTUS_TARGET_MHZ=450 QUARTUS_SEED=2 \
+  SETUP_MARGIN_NS=0.3 FIT_MARGIN_NS=0.15 LOGIC_FIFO_PROFILE=rx-control
+```
+
+此入口会重新跑功能测试并创建新轮次，不能保证另一工具版本/环境下精确重现 picosecond 级结果。`SETUP_MARGIN_NS` 是独立记录的期望余量，不会伪造达标；`FIT_MARGIN_NS` 只用于物理优化。判断时同时查看 `passed` 和 `setup_margin_goal_met`。
+
+## 13. 原始证据
 
 | 原件 | 内容 |
 |---|---|
-| [result.json](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/result.json) | 全部门禁、时序、测试、资源摘要 |
-| [Fitter summary](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/project/output_files/rx_core_400mhz.fit.summary) | 最终资源和器件状态 |
-| [Fitter 完整报告](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/project/output_files/rx_core_400mhz.fit.rpt) | RAM 映射和资源细项 |
-| [STA 完整报告](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/project/output_files/rx_core_400mhz.sta.rpt) | GUI Design Closure、multicorner 和最差路径 |
-| [Signoff Design Assistant](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/project/output_files/rx_core_400mhz.tq.drc.signoff.rpt) | CDC、其余规则及 waived 数量 |
-| [全工作角 summary.tsv](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/project/timing_reports/summary.tsv) | 两组内部路径的逐工作角结果 |
-| [check_timing.rpt](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/project/timing_reports/check_timing.rpt) | 约束完整性 |
-| [unconstrained_paths.rpt](../integrations/rx/build/timing-iterations/20261201-104431-5eb3bc/project/timing_reports/unconstrained_paths.rpt) | 未约束路径计数 |
-| [完整轮次及复现报告](rx-m4-m8-quartus-validation.md) | 全部尝试、修复经过、GUI 操作及重新编译方式 |
+| [最终 result.json](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/result.json) | 频率、余量目标、功能复用来源、全部时序与DA结论 |
+| [timing_config.json](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/project/timing_config.json) | 实际 seed、fit/signoff周期 |
+| [Fitter summary](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/project/output_files/rx_core_450mhz.fit.summary) | 最终资源 |
+| [Fitter 完整报告](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/project/output_files/rx_core_450mhz.fit.rpt) | RAM及资源细项 |
+| [STA 完整报告](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/project/output_files/rx_core_450mhz.sta.rpt) | GUI Design Closure、最差路径 |
+| [Signoff DA](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/project/output_files/rx_core_450mhz.tq.drc.signoff.rpt) | High/Medium/Low及waived计数 |
+| [全工作角汇总](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/project/timing_reports/summary.tsv) | 逐工作角/检查/路径 |
+| [保留审计 result.json](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/retention_audit/result.json) | 结构及来源复核，含证据SHA256 |
+| [裁剪明细](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/retention_audit/sweep_removals.csv) | 完整删除表展开 |
+| [RAM清单](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/retention_audit/ram_inventory.tsv) | 物理存储维度 |
+| [post-fit接口活性](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/retention_audit/postfit/interface_liveness.tsv) | 16组输入/20组输出 |
+| [post-fit状态/队列](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/retention_audit/postfit/register_groups.tsv) | lane、generation、队列保留 |
+| [源码指纹](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/source_hashes.json) / [RTL manifest](../integrations/rx/build/timing-iterations/20261210-173036-physical-bd7de4/rtl/manifest.json) | 原始/映射后哈希、源码快照 |
+| [气泡优化前报告](rx-resource-timing-20261202.md) | 优化前450 MHz结果，不是当前最新结果 |
 
-打开工程时确认标题栏包含 `20261201-104431-5eb3bc`。旧轮次 `20261201-004455-5f06ec` 有 CDC High，其历史 `passed=true` 是旧版门禁漏检所致，不能用它判断最新 Design Closure。原件位于 build 目录，clean 或删除 build 会丢失，不能只保留本 Markdown 后删除原始证据。
+原始编译数据库和报告位于 build 下；clean/删除 build 会丢失。不要仅保存 Markdown 后删除原始证据。所有旧轮次及其原始失败状态均保留。

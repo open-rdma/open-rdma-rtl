@@ -31,3 +31,12 @@ TARGETS = {
         "cocotb_dir": "build/compactor/cocotb",
     },
 }
+
+for name, top, rtl_dir in (
+    ("benchmark", "mkDmaEngineBenchmark", "build/benchmark/verilog"),
+    ("benchmark_rtl", "m1_core_benchmark", "build/benchmark-rtl/rtl"),
+):
+    TARGETS[name] = dict(TARGETS["dma"], hdl_toplevel=top,
+                         verilog_dir=rtl_dir, cocotb_dir=f"build/{name}/cocotb")
+    if name == "benchmark_rtl":
+        TARGETS[name]["primitives"] = ()

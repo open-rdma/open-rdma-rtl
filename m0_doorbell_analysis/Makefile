@@ -9,6 +9,12 @@ TOP_decoder := mkTestDoorbellDecoder
 TOP_FILE_decoder := tb/TestDoorbellDecoder.bsv
 TOP_doorbell := mkTestDoorbellTxMvp
 TOP_FILE_doorbell := tb/TestDoorbellTxMvp.bsv
+TOP_benchmark := mkDoorbellBenchmark
+TOP_FILE_benchmark := src/DoorbellBenchmark.bsv
+TOP_packet_count := mkTestQpPacketCount
+TOP_FILE_packet_count := tb/TestQpPacketCount.bsv
+TOP_qp_state := mkTestQpState
+TOP_FILE_qp_state := tb/TestQpState.bsv
 TOP := $(TOP_$(TARGET))
 TOP_FILE := $(TOP_FILE_$(TARGET))
 BSC_PATH := $(abspath tb):$(abspath src):$(SHARED_COMMON_BSV):+
@@ -18,7 +24,7 @@ SIM_TARGET := $(TARGET)
 DEFINE_STANDARD_TESTS := 0
 
 ifeq ($(strip $(TOP)),)
-$(error 不支持 TARGET '$(TARGET)'；可用值：default decoder doorbell)
+$(error 不支持 TARGET '$(TARGET)'；可用值：default decoder doorbell benchmark packet_count qp_state)
 endif
 
 include $(SHARED_MAKE_DIR)/bsv-cocotb.mk
@@ -50,3 +56,24 @@ test-negative: verilog
 		PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
 		$(PYTHON) -m openrdma_flow_tb.sim.expected_fatal \
 			--project-root $(CURDIR) --config $(SIM_CONFIG) --target decoder
+
+QUARTUS_FAMILY ?= Agilex 7
+QUARTUS_DEVICE ?= AGIB027R29A1E2VC
+
+.PHONY: benchmark-rtl test-benchmark test-benchmark-rtl timing-iteration
+benchmark-rtl:
+	$(MAKE) verilog TARGET=benchmark PYTHON=$(PYTHON) BSC=$(BSC) BSC_FLAGS="$(BSC_FLAGS) -elab -remove-dollar"
+	$(PYTHON) tools/export_rtl.py --bsc $(BSC) --reference-tools $(M1_DIR)/tools \
+		--bdir build/benchmark/verilog --output build/benchmark-rtl
+
+test-benchmark:
+	$(MAKE) run TARGET=benchmark SIM_TARGET=benchmark PYTHON=$(PYTHON) BSC=$(BSC) SIM=$(SIM)
+
+test-benchmark-rtl:
+	TMPDIR=/tmp TMP=/tmp TEMP=/tmp SIM=$(SIM) BSC=$(BSC) \
+		PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
+		$(PYTHON) -m openrdma_flow_tb.sim.runner --project-root $(CURDIR) \
+			--config $(SIM_CONFIG) --target benchmark_rtl --suite short
+
+timing-iteration:
+	$(PYTHON) tools/timing_iteration.py --family "$(QUARTUS_FAMILY)" --device "$(QUARTUS_DEVICE)"

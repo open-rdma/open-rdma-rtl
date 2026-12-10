@@ -26,8 +26,9 @@ module mkRetxRetryEngine(RetxRetryEngineIfc);
     Reg#(Bit#(32)) hostSession <- mkReg(0);
     Reg#(Bit#(32)) nicSession <- mkReg(0);
     Reg#(Phase) phase <- mkReg(IDLE);
-    Reg#(RetxRetryEntry) cur <- mkReg(unpack(0));
-    Reg#(RetxAdmissionGrantHw) grant <- mkReg(unpack(0));
+    // WAIT_GRANT/FETCH are entered only after their payload registers are written.
+    Reg#(RetxRetryEntry) cur <- mkRegU;
+    Reg#(RetxAdmissionGrantHw) grant <- mkRegU;
     Reg#(Bit#(16)) fetchId <- mkReg(0);
     Reg#(Bool) descSent <- mkReg(False);
 

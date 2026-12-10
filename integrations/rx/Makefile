@@ -59,10 +59,18 @@ test-error-arbiter: preflight
 
 QUARTUS_FAMILY ?=
 QUARTUS_DEVICE ?=
+QUARTUS_TARGET_MHZ ?= 400
+QUARTUS_SEED ?= 1
+SETUP_MARGIN_NS ?= 0
+FIT_MARGIN_NS ?= 0
+LOGIC_FIFO_PROFILE ?= none
 TIMING_RUN_ROOT ?= $(CURDIR)/build/timing-iterations
 .PHONY: timing-iteration
 timing-iteration:
 	@test -n "$(QUARTUS_FAMILY)" -a -n "$(QUARTUS_DEVICE)" || \
 		{ printf '%s\n' 'Set QUARTUS_FAMILY and the complete QUARTUS_DEVICE explicitly'; exit 2; }
 	$(PYTHON) tools/timing_iteration.py --family "$(QUARTUS_FAMILY)" \
-		--device "$(QUARTUS_DEVICE)" --bsc "$(BSC)" --run-root "$(TIMING_RUN_ROOT)"
+		--device "$(QUARTUS_DEVICE)" --bsc "$(BSC)" --run-root "$(TIMING_RUN_ROOT)" \
+		--target-mhz "$(QUARTUS_TARGET_MHZ)" --seed "$(QUARTUS_SEED)" \
+		--setup-margin-ns "$(SETUP_MARGIN_NS)" --fit-margin-ns "$(FIT_MARGIN_NS)" \
+		--logic-fifo-profile "$(LOGIC_FIFO_PROFILE)"
