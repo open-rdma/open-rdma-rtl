@@ -1,6 +1,7 @@
 package RxRqBitmapManager;
 import Vector::*;
 import FIFOF::*;
+import RWire::*;
 import RegFile::*;
 import BRAMCore::*;
 import CommonTypes::*;
@@ -34,13 +35,48 @@ typedef enum {
     RQ_BELONGS, RQ_OFFSET, RQ_RANGES, RQ_RANGE_FINISH,
     RQ_PHYSICAL_START, RQ_PHYSICAL_FINISH, RQ_PHYSICAL_END,
     RQ_VALIDATE, RQ_COUNTS, RQ_NORMALIZE, RQ_PREPARE, RQ_COMMIT,
-    RQ_SCAN_CHECK, RQ_SCAN_COMMIT
+    RQ_SCAN_CHECK, RQ_SCAN_COMMIT,
+    RQ_SMALL_RANGES, RQ_SMALL_FINISH, RQ_SMALL_TRANSLATE,
+    RQ_SMALL_PHYSICAL, RQ_SMALL_CHECK, RQ_SMALL_PREPARE
 } RxRqPhase deriving(Bits, Eq, FShow);
 
 typedef enum {
     RQ_ADMIT = 1, RQ_PENDING = 2, RQ_REPLACE = 4,
     RQ_DUPLICATE = 8, RQ_OUTSIDE = 16, RQ_FATAL = 32
 } RxRqDisposition deriving(Bits, Eq, FShow);
+
+function Bool rxRqIsMrcOpcode(RxParsedPacket packet);
+    // Identify the local experimental MRC wire semantics from this packet only.
+    // Never infer or latch a wire profile: another QP/packet must stay legacy.
+    return packet.opcode == zeroExtend(pack(OP_MRC_WRITE_FIRST))
+        || packet.opcode == zeroExtend(pack(OP_MRC_WRITE_MIDDLE))
+        || packet.opcode == zeroExtend(pack(OP_MRC_WRITE_LAST))
+        || packet.opcode == zeroExtend(pack(OP_MRC_WRITE_ONLY));
+endfunction
+
+// Only normal-Write data packets may enter the RQ bitmap pipeline.
+function Bool rxRqIsDataWrite(RxParsedPacket packet);
+    return rxRqIsMrcOpcode(packet)
+        || packet.opcode == zeroExtend(pack(OP_WRITE_FIRST))
+        || packet.opcode == zeroExtend(pack(OP_WRITE_MIDDLE))
+        || packet.opcode == zeroExtend(pack(OP_WRITE_LAST))
+        || packet.opcode == zeroExtend(pack(OP_WRITE_ONLY));
+endfunction
+
+function Bool rxRqOpcodeMatchesSegment(RxParsedPacket packet);
+    Bool mrc = rxRqIsMrcOpcode(packet);
+    // The parsed first/last bits decide the expected wire opcode family.
+    // FIRST/MIDDLE/LAST must not claim ONLY (or vice versa).
+    if (packet.first && packet.last)
+        return packet.opcode == zeroExtend(pack(mrc ? OP_MRC_WRITE_ONLY : OP_WRITE_ONLY));
+    else if (packet.first)
+        return packet.opcode == zeroExtend(pack(mrc ? OP_MRC_WRITE_FIRST : OP_WRITE_FIRST));
+    else if (packet.last)
+        return packet.opcode == zeroExtend(pack(mrc ? OP_MRC_WRITE_LAST : OP_WRITE_LAST));
+    else
+        return packet.opcode == zeroExtend(pack(mrc ? OP_MRC_WRITE_MIDDLE : OP_WRITE_MIDDLE))
+            && (mrc || rxRqIsDataWrite(packet));
+endfunction
 
 // Commit guards test one registered bit rather than decoding a shared enum.
 function Bool rxRqDispositionIs(RxRqDisposition actual, RxRqDisposition expected);
@@ -62,6 +98,47 @@ function Tuple2#(Bit#(26), Bit#(14)) rxRqDivideRadix4(
     Bit#(14) nextRemainder = truncate(trial - subtractor);
     return tuple2({quotient[23:0], digit}, nextRemainder);
 endfunction
+
+typedef struct {
+    RxParsedPacket packet;
+    RxQpIndex qp;
+    Bool uniqueQp;
+} RxRqCandidate deriving(Bits, Eq, FShow);
+
+// Immutable context carried by the independent-QP small-message pipeline.
+typedef struct {
+    RxParsedPacket packet;
+    RxQpIndex qp;
+    RxQpConfig cfg;
+    RxRqState state;
+} RxRqSmallContext deriving(Bits, Eq, FShow);
+typedef struct {
+    RxRqSmallContext ctx;
+    RxRqWideParts region;
+    RxRqWideParts message;
+    RxRqWideParts offset;
+} RxRqSmallParts deriving(Bits, Eq, FShow);
+typedef struct {
+    RxRqSmallContext ctx;
+    Bit#(65) regionEnd;
+    Bit#(65) messageEnd;
+    Bit#(65) offset;
+} RxRqSmallRange deriving(Bits, Eq, FShow);
+typedef struct {
+    RxRqSmallContext ctx;
+    RxRqWideParts physical;
+    Bool virtualAccess;
+} RxRqSmallTranslation deriving(Bits, Eq, FShow);
+typedef struct {
+    RxRqSmallContext ctx;
+    Bit#(66) physical;
+    Bool virtualAccess;
+} RxRqSmallPhysical deriving(Bits, Eq, FShow);
+typedef struct {
+    RxRqSmallContext ctx;
+    Bit#(64) physical;
+    Bool valid;
+} RxRqSmallChecked deriving(Bits, Eq, FShow);
 
 typedef enum { RQ_SCAN_SKIP, RQ_SCAN_AGE, RQ_SCAN_REQUEUE, RQ_SCAN_TIMEOUT }
     RxRqScanDisposition deriving(Bits, Eq, FShow);
@@ -95,12 +172,25 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
     Reg#(Bool) running <- mkReg(False);
     Reg#(Bool) failed <- mkReg(False);
     Vector#(RxQpCount, Reg#(RxQpConfig)) cfgs <- replicateM(mkReg(unpack(0)));
+    // Decode fixed QP limits at configuration, outside packet phase control.
+    Vector#(RxQpCount, Reg#(Bit#(13))) firstLimits <- replicateM(mkReg(0));
+    Vector#(RxQpCount, Reg#(Bit#(13))) contLimits <- replicateM(mkReg(0));
+    Vector#(RxQpCount, Reg#(Bit#(13))) mrcPmtus <- replicateM(mkReg(0));
+    Vector#(RxQpCount, Reg#(Bool)) pmtuValids <- replicateM(mkReg(False));
+    Reg#(Bit#(13)) firstLimitReg <- mkReg(0);
+    Reg#(Bit#(13)) contLimitReg <- mkReg(0);
+    Reg#(Bit#(13)) mrcPmtuReg <- mkReg(0);
+    Reg#(Bool) mrcReg <- mkReg(False);
+    Reg#(Bool) pmtuValidReg <- mkReg(False);
     Vector#(RxQpCount, Reg#(RxRqState)) states <- replicateM(mkReg(unpack(0)));
     Vector#(RxQpCount, Reg#(Bit#(RxWindowSize))) pendingValid <- replicateM(mkReg(0));
+    // Exact per-QP summaries are committed atomically with each bitmap change.
+    Vector#(RxQpCount, Reg#(Bool)) pendingNonempty <- replicateM(mkReg(False));
     BRAM_PORT#(RxPendingIndex, RxParsedPacket) pendingPackets <- mkBRAMCore1(64, False);
     RegFile#(RxPendingIndex, RxPendingAge) pendingAge <- mkRegFileFull;
     Vector#(RxLaneCount, FIFOF#(RxParsedPacket)) inputQ <- replicateM(mkSizedFIFOF(rxRqInputQueueDepth));
     FIFOF#(RxParsedPacket) ingressQ <- mkSizedFIFOF(rxRqIngressQueueDepth);
+    FIFOF#(RxRqCandidate) candidateQ <- mkFIFOF;
     FIFOF#(RxAdmittedPacket) admittedRouteQ <- mkSizedFIFOF(rxRqRouteQueueDepth);
     FIFOF#(RxBufferRelease) releaseRouteQ <- mkSizedFIFOF(rxRqRouteQueueDepth);
     Vector#(RxLaneCount, FIFOF#(RxAdmittedPacket)) admittedQ <- replicateM(mkSizedFIFOF(rxRqLaneQueueDepth));
@@ -114,7 +204,7 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
     Reg#(Bool) resolvePhase <- mkReg(False);
     Reg#(RxRqPhase) phase <- mkReg(RQ_IDLE);
 
-    // 全局仅一项状态事务在途。扫描也占用这个槽，避免旧 QP snapshot 覆盖新状态。
+    // General transactions and pending scans retain one owner; small QPs use reservations.
     Reg#(RxParsedPacket) packetReg <- mkRegU;
     Reg#(RxParsedPacket) scanPacketReg <- mkRegU;
     Reg#(RxQpIndex) qpReg <- mkRegU;
@@ -174,11 +264,31 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
     Reg#(RxFeedback) preparedFeedback <- mkRegU;
     Reg#(RxPendingAge) scanAgeReg <- mkRegU;
     Reg#(Bool) scanValidReg <- mkRegU;
+    Reg#(Bool) scanPendingRemainsReg <- mkRegU;
     Reg#(RxRqScanDisposition) scanDisposition <- mkRegU;
+
+    FIFOF#(RxRqSmallContext) smallContextQ <- mkFIFOF;
+    FIFOF#(RxRqSmallParts) smallPartsQ <- mkFIFOF;
+    FIFOF#(RxRqSmallRange) smallRangeQ <- mkFIFOF;
+    FIFOF#(RxRqSmallTranslation) smallTranslateQ <- mkFIFOF;
+    FIFOF#(RxRqSmallPhysical) smallPhysicalQ <- mkFIFOF;
+    FIFOF#(RxRqSmallChecked) smallCheckedQ <- mkFIFOF;
+    Vector#(RxQpCount, Reg#(Bool)) smallBusy <- replicateM(mkReg(False));
+    RWire#(RxQpIndex) smallAcquire <- mkRWire;
+    RWire#(RxQpIndex) smallRelease <- mkRWire;
+    Bool smallInFlight = False;
+    for (Integer i = 0; i < valueOf(RxQpCount); i = i + 1) begin
+        smallInFlight = smallInFlight || smallBusy[i];
+        rule updateSmallReservation;
+            Bool acquire = smallAcquire.wget == tagged Valid fromInteger(i);
+            Bool relinquish = smallRelease.wget == tagged Valid fromInteger(i);
+            if (acquire || relinquish) smallBusy[i] <= acquire;
+        endrule
+    end
 
     Bool pendingExists = False;
     for (Integer i = 0; i < valueOf(RxQpCount); i = i + 1)
-        pendingExists = pendingExists || pendingValid[i] != 0;
+        pendingExists = pendingExists || pendingNonempty[i];
 
     function Action finishCandidate();
         action
@@ -214,9 +324,10 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
         endrule
     end
 
-    rule selectCandidate(running && !failed && !resolvePhase && phase == RQ_IDLE);
+    // Decode QPN before taking the QP state snapshot. The independent lookup
+    // overlaps the previous packet's classify, keeping its mux off that path.
+    rule decodeCandidate(running && !failed);
         let packet = ingressQ.first;
-        ingressQ.deq;
         Bit#(3) matchCount = 0;
         RxQpIndex qp = 0;
         for (Integer i = 0; i < valueOf(RxQpCount); i = i + 1) begin
@@ -225,25 +336,37 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
                 qp = fromInteger(i);
             end
         end
+        candidateQ.enq(RxRqCandidate{packet:packet, qp:qp, uniqueQp:matchCount == 1});
+        ingressQ.deq;
+    endrule
+    rule selectCandidate(running && !failed && !resolvePhase && phase == RQ_IDLE
+            && (!candidateQ.first.uniqueQp || !smallBusy[candidateQ.first.qp]));
+        let candidate = candidateQ.first;
+        let packet = candidate.packet;
+        let qp = candidate.qp;
+        candidateQ.deq;
         packetReg <= packet;
         qpReg <= qp;
-        uniqueQp <= matchCount == 1;
-        phase <= RQ_LOAD;
-    endrule
-
-    rule loadCandidate(running && !failed && phase == RQ_LOAD);
-        if (!uniqueQp) begin
+        if (!candidate.uniqueQp) begin
             disposition <= RQ_FATAL;
             fatalCode <= RX_UNKNOWN_QP;
             phase <= RQ_COMMIT;
         end
         else begin
-            let state = states[qpReg];
-            cfgReg <= cfgs[qpReg];
+            let state = states[qp];
+            let isMrc = rxRqIsMrcOpcode(packet);
+            cfgReg <= cfgs[qp];
+            // Full PMTU is selected only for an MRC opcode on this packet.
+            // Legacy limits remain registered per QP and are never relaxed.
+            firstLimitReg <= isMrc ? mrcPmtus[qp] : firstLimits[qp];
+            contLimitReg <= isMrc ? mrcPmtus[qp] : contLimits[qp];
+            mrcPmtuReg <= mrcPmtus[qp];
+            mrcReg <= isMrc;
+            pmtuValidReg <= pmtuValids[qp];
             stateReg <= state;
             nextPsnReg <= state.ackPsn + 1;
-            pendingBitsReg <= pendingValid[qpReg];
-            pendingPackets.put(False, {qpReg, truncate(packetReg.psn)}, unpack(0));
+            pendingBitsReg <= pendingValid[qp];
+            pendingPackets.put(False, {qp, truncate(packet.psn)}, unpack(0));
             phase <= RQ_CLASSIFY;
         end
     endrule
@@ -282,15 +405,114 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
             classified = RQ_OUTSIDE;
             phase <= RQ_COMMIT;
         end
+        else if (establishing && !state.contextValid && state.receiveBitmap == 0
+                && !pendingExists && packet.last && packet.messageBytes != 0
+                && packet.messageBytes <= 512
+                && zeroExtend(packet.payloadBytes) == packet.messageBytes
+                && pmtuValidReg && cfgReg.remoteWrite
+                && packet.rkey == cfgReg.rkey
+                && packet.payloadBytes <= firstLimitReg
+                && rxRqOpcodeMatchesSegment(packet)
+                && !rxRqIsMrcOpcode(packet) && rxRqIsDataWrite(packet)) begin
+            // Only an in-order, complete small message takes the short path.
+            // All malformed/stateful/out-of-order cases retain the reference path.
+            smallContextQ.enq(RxRqSmallContext{packet:packet, qp:qpReg, cfg:cfgReg, state:state});
+            smallAcquire.wset(qpReg);
+            phase <= RQ_IDLE;
+        end
+        else if (establishing && !rxRqIsDataWrite(packet)) begin
+            classified = RQ_FATAL;
+            fatalCode <= RX_BAD_SEGMENT;
+            phase <= RQ_COMMIT;
+        end
         else begin
             phase <= RQ_COUNT;
         end
         disposition <= classified;
     endrule
 
-    rule prepareCount(running && !failed && phase == RQ_COUNT);
-        let firstLimit = firstPayloadLimit(cfgReg.pmtu);
-        let contLimit = contPayloadLimit(cfgReg.pmtu);
+    // Reserve each QP until atomic commit; other QPs can enter every three
+    // cycles. The general owner and pending scanner wait for these commits.
+    rule smallRanges(running && !failed);
+        let c = smallContextQ.first;
+        smallContextQ.deq;
+        smallPartsQ.enq(RxRqSmallParts{ctx:c,
+            region:rxRqAddParts(zeroExtend(c.cfg.virtualBase), zeroExtend(c.cfg.regionBytes)),
+            message:rxRqAddParts(zeroExtend(c.packet.remoteAddr), zeroExtend(c.packet.messageBytes)),
+            offset:rxRqSubParts(zeroExtend(c.packet.remoteAddr), zeroExtend(c.cfg.virtualBase))});
+    endrule
+    rule smallFinish(running && !failed);
+        let x = smallPartsQ.first;
+        smallPartsQ.deq;
+        smallRangeQ.enq(RxRqSmallRange{ctx:x.ctx,
+            regionEnd:truncate(rxRqFinishAdd(x.region)),
+            messageEnd:truncate(rxRqFinishAdd(x.message)),
+            offset:truncate(rxRqFinishSub(x.offset))});
+    endrule
+    rule smallTranslate(running && !failed);
+        let x = smallRangeQ.first;
+        let c = x.ctx;
+        smallRangeQ.deq;
+        smallTranslateQ.enq(RxRqSmallTranslation{ctx:c,
+            physical:rxRqAddParts(zeroExtend(c.cfg.physicalBase), zeroExtend(x.offset)),
+            virtualAccess:c.packet.remoteAddr >= c.cfg.virtualBase
+                && x.messageEnd <= x.regionEnd && x.messageEnd <= rxAddressLimit65()});
+    endrule
+    rule smallPhysical(running && !failed);
+        let x = smallTranslateQ.first;
+        smallTranslateQ.deq;
+        smallPhysicalQ.enq(RxRqSmallPhysical{ctx:x.ctx,
+            physical:rxRqFinishAdd(x.physical), virtualAccess:x.virtualAccess});
+    endrule
+    rule smallCheck(running && !failed);
+        let x = smallPhysicalQ.first;
+        Bit#(10) length = truncate(x.ctx.packet.messageBytes);
+        Bit#(10) lowEnd = zeroExtend(x.physical[8:0]) + length;
+        Bool physicalFits = x.physical[65:64] == 0
+            && (x.physical[63:9] != '1 || lowEnd <= 512);
+        smallPhysicalQ.deq;
+        smallCheckedQ.enq(RxRqSmallChecked{ctx:x.ctx,
+            physical:truncate(x.physical), valid:x.virtualAccess && physicalFits});
+    endrule
+    rule smallCommit(running && !failed && smallCheckedQ.first.valid);
+        let x = smallCheckedQ.first;
+        let c = x.ctx;
+        let packet = c.packet;
+        RxRqState nextState = c.state;
+        nextState.contextValid = False;
+        nextState.startPsn = packet.psn;
+        nextState.lastPsn = packet.psn;
+        nextState.remoteAddr = packet.remoteAddr;
+        nextState.rkey = packet.rkey;
+        nextState.messageBytes = packet.messageBytes;
+        nextState.ackPsn = packet.psn;
+        nextState.receiveBitmap = 0;
+        nextState.oooCount = 0;
+        admittedRouteQ.enq(RxAdmittedPacket {
+            globalSeq:globalSeq, payloadTag:packet.payloadTag,
+            lane:packet.lane, qp:c.qp, qpn:packet.qpn, psn:packet.psn,
+            dmaAddr:x.physical, payloadStart:packet.payloadStart,
+            payloadBytes:packet.payloadBytes, messageBytes:packet.messageBytes,
+            first:True, last:True, ackValid:True, ackPsnAfterMerge:packet.psn,
+            messageComplete:True, messageLastPsn:packet.psn});
+        feedbackQ.enq(rxFeedbackSnapshot(c.cfg, nextState, packet.psn, False));
+        states[c.qp] <= nextState;
+        globalSeq <= globalSeq + 1;
+        smallCheckedQ.deq;
+        smallRelease.wset(c.qp);
+    endrule
+    rule smallReject(running && !failed && !smallCheckedQ.first.valid);
+        let x = smallCheckedQ.first;
+        releaseRouteQ.enq(RxBufferRelease{tag:x.ctx.packet.payloadTag});
+        errorQ.enq(RxError{qpn:x.ctx.packet.qpn, psn:x.ctx.packet.psn, code:RX_ACCESS_DENIED});
+        smallCheckedQ.deq;
+        smallRelease.wset(x.ctx.qp);
+        failed <= True;
+    endrule
+
+    rule prepareCount(running && !failed && phase == RQ_COUNT && !smallInFlight);
+        let firstLimit = firstLimitReg;
+        let contLimit = contLimitReg;
         if (!establishingReg) begin
             contextLastReg <= stateReg.lastPsn;
             phase <= RQ_INDEX;
@@ -299,20 +521,36 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
             countMinusOneReg <= '1;
             phase <= RQ_INDEX;
         end
-        else if (contextBytesReg <= zeroExtend(firstLimit)) begin
-            countMinusOneReg <= 0;
-            phase <= RQ_INDEX;
-        end
         else begin
-            // legacy 的 CONT-FIRST=16，因此 ceil 分子 len-FIRST+CONT-1 精确等于 len+15。
-            divQuotient <= zeroExtend(contextBytesReg) + 26'd15;
-            divRemainder <= 0;
-            Bit#(15) divisor = zeroExtend(contLimit);
-            divDivisor <= divisor;
-            divTwice <= divisor << 1;
-            divThrice <= (divisor << 1) + divisor;
-            divStep <= 0;
-            phase <= RQ_DIVIDE;
+            if (mrcReg) begin
+                // Exact local MRC count: 1 + floor((len - 1) / full_PMTU).
+                // PMTU 0..4 are powers of two; invalid codes retain zero divisor.
+                Bit#(25) lastByte = contextBytesReg - 1;
+                case (mrcPmtuReg)
+                    13'd256: countMinusOneReg <= zeroExtend(lastByte[24:8]);
+                    13'd512: countMinusOneReg <= zeroExtend(lastByte[24:9]);
+                    13'd1024: countMinusOneReg <= zeroExtend(lastByte[24:10]);
+                    13'd2048: countMinusOneReg <= zeroExtend(lastByte[24:11]);
+                    13'd4096: countMinusOneReg <= zeroExtend(lastByte[24:12]);
+                    default: countMinusOneReg <= '1;
+                endcase
+                phase <= RQ_INDEX;
+            end
+            else if (contextBytesReg <= zeroExtend(firstLimit)) begin
+                countMinusOneReg <= 0;
+                phase <= RQ_INDEX;
+            end
+            else begin
+                // legacy 的 CONT-FIRST=16，因此 ceil 分子 len-FIRST+CONT-1 精确等于 len+15。
+                divQuotient <= zeroExtend(contextBytesReg) + 26'd15;
+                divRemainder <= 0;
+                Bit#(15) divisor = zeroExtend(contLimit);
+                divDivisor <= divisor;
+                divTwice <= divisor << 1;
+                divThrice <= (divisor << 1) + divisor;
+                divStep <= 0;
+                phase <= RQ_DIVIDE;
+            end
         end
     endrule
 
@@ -347,8 +585,10 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
             phase <= RQ_COMMIT;
         end
         else begin
-            // FIRST+(i-1)*CONT = i*MTU-12*i-16，i=0 单独处理。
-            scaledMinus16Reg <= rxRqScaledIndex(packetIndexReg, cfgReg.pmtu) - 16;
+            // Legacy: FIRST+(i-1)*CONT = i*MTU-12*i-16. MRC: every
+            // continuation starts after i full PMTU payloads.
+            scaledMinus16Reg <= mrcReg ? '0
+                : rxRqScaledIndex(packetIndexReg, cfgReg.pmtu) - 16;
             Bit#(28) index = zeroExtend(packetIndexReg);
             twelveIndexReg <= (index << 3) + (index << 2);
             phase <= RQ_OFFSET;
@@ -356,8 +596,15 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
     endrule
 
     rule packetOffset(running && !failed && phase == RQ_OFFSET);
-        messageOffsetReg <= packetIndexReg == 0 ? 0
-            : scaledMinus16Reg - zeroExtend(twelveIndexReg);
+        if (mrcReg) begin
+            // zeroExtend(index) * PMTU is exact for the 25-bit length domain
+            // and the 16-bit PSN index, and cannot overflow 38 bits.
+            messageOffsetReg <= zeroExtend(packetIndexReg) * zeroExtend(mrcPmtuReg);
+        end
+        else begin
+            messageOffsetReg <= packetIndexReg == 0 ? 0
+                : scaledMinus16Reg - zeroExtend(twelveIndexReg);
+        end
         phase <= RQ_RANGES;
     endrule
 
@@ -365,7 +612,7 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
         Bit#(38) bytes = zeroExtend(contextBytesReg);
         remainingReg <= messageOffsetReg < bytes ? bytes - messageOffsetReg : 0;
         packetLimitReg <= packetIndexReg == 0
-            ? firstPayloadLimit(cfgReg.pmtu) : contPayloadLimit(cfgReg.pmtu);
+            ? firstLimitReg : contLimitReg;
         regionParts <= rxRqAddParts(zeroExtend(cfgReg.virtualBase), zeroExtend(cfgReg.regionBytes));
         messageParts <= rxRqAddParts(zeroExtend(contextAddrReg), zeroExtend(contextBytesReg));
         mrOffsetParts <= rxRqSubParts(zeroExtend(contextAddrReg), zeroExtend(cfgReg.virtualBase));
@@ -385,11 +632,13 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
         physicalStartParts <= rxRqAddParts(zeroExtend(cfgReg.physicalBase), zeroExtend(mrOffsetReg));
         Bool virtualRange = contextAddrReg >= cfgReg.virtualBase
             && messageEndReg <= regionEndReg && messageEndReg <= rxAddressLimit65();
-        virtualAccessReg <= txPmtuBytes(cfgReg.pmtu) != 0 && cfgReg.remoteWrite
+        virtualAccessReg <= pmtuValidReg && cfgReg.remoteWrite
             && cfgReg.rkey == contextRkeyReg && contextBytesReg != 0 && virtualRange;
         Bool expectedLast = messageOffsetReg + expectedBytesReg == zeroExtend(contextBytesReg);
         segmentReg <= packetReg.first == (packetIndexReg == 0)
             && packetReg.last == expectedLast
+            && rxRqOpcodeMatchesSegment(packetReg)
+            && mrcReg == rxRqIsMrcOpcode(packetReg)
             && (!packetReg.first || (packetReg.remoteAddr == contextAddrReg
                 && packetReg.rkey == contextRkeyReg && packetReg.messageBytes == contextBytesReg))
             && expectedBytesReg != 0 && zeroExtend(packetReg.payloadBytes) == expectedBytesReg;
@@ -473,41 +722,42 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
     endrule
 
     // 每个分支只依赖它实际要写的队列；状态和所有相关输出在同一拍原子提交。
-    rule commitAdmit(running && !failed && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_ADMIT));
+    rule commitAdmit(running && !failed && !smallInFlight && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_ADMIT));
         admittedRouteQ.enq(preparedAdmitted);
         feedbackQ.enq(preparedFeedback);
         states[qpReg] <= preparedState;
         globalSeq <= nextSeqReg;
         finishCandidate;
     endrule
-    rule commitPending(running && !failed && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_PENDING));
+    rule commitPending(running && !failed && !smallInFlight && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_PENDING));
         RxWindowIndex ring = truncate(packetReg.psn);
         pendingPackets.put(True, {qpReg, ring}, packetReg);
         pendingAge.upd({qpReg, ring}, 0);
         Bit#(RxWindowSize) bits = pendingBitsReg;
         bits[ring] = 1;
         pendingValid[qpReg] <= bits;
+        pendingNonempty[qpReg] <= True;
         finishCandidate;
     endrule
-    rule commitReplace(running && !failed && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_REPLACE));
+    rule commitReplace(running && !failed && !smallInFlight && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_REPLACE));
         RxWindowIndex ring = truncate(packetReg.psn);
         releaseRouteQ.enq(RxBufferRelease{tag:existingPendingReg.payloadTag});
         pendingPackets.put(True, {qpReg, ring}, packetReg);
         pendingAge.upd({qpReg, ring}, 0);
         finishCandidate;
     endrule
-    rule commitDuplicate(running && !failed && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_DUPLICATE));
+    rule commitDuplicate(running && !failed && !smallInFlight && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_DUPLICATE));
         releaseRouteQ.enq(RxBufferRelease{tag:packetReg.payloadTag});
         feedbackQ.enq(rxFeedbackSnapshot(cfgReg, stateReg, packetReg.psn, False));
         finishCandidate;
     endrule
-    rule commitOutside(running && !failed && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_OUTSIDE));
+    rule commitOutside(running && !failed && !smallInFlight && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_OUTSIDE));
         releaseRouteQ.enq(RxBufferRelease{tag:packetReg.payloadTag});
         feedbackQ.enq(rxFeedbackSnapshot(cfgReg, stateReg, packetReg.psn, True));
         errorQ.enq(RxError{qpn:packetReg.qpn, psn:packetReg.psn, code:RX_OUT_OF_WINDOW});
         finishCandidate;
     endrule
-    rule commitFatal(running && !failed && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_FATAL));
+    rule commitFatal(running && !failed && !smallInFlight && phase == RQ_COMMIT && rxRqDispositionIs(disposition, RQ_FATAL));
         releaseRouteQ.enq(RxBufferRelease{tag:packetReg.payloadTag});
         errorQ.enq(RxError{qpn:packetReg.qpn, psn:packetReg.psn, code:fatalCode});
         failed <= True;
@@ -515,12 +765,23 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
     endrule
 
     // Synchronous packet read uses the existing SELECT -> CHECK boundary.
-    rule selectPending(running && !failed && resolvePhase && phase == RQ_IDLE && pendingExists);
+    rule selectPending(running && !failed && resolvePhase && phase == RQ_IDLE && pendingExists && !smallInFlight);
         pendingPackets.put(False, {pendingScanQp, pendingScanIndex}, unpack(0));
         scanAgeReg <= pendingAge.sub({pendingScanQp, pendingScanIndex});
         scanValidReg <= pendingValid[pendingScanQp][pendingScanIndex] == 1;
+        // The scan owns pendingValid until commit, including any output stalls.
+        Bit#(RxWindowSize) remaining = pendingValid[pendingScanQp];
+        remaining[pendingScanIndex] = 0;
+        scanPendingRemainsReg <= remaining != 0;
         stateReg <= states[pendingScanQp];
         cfgReg <= cfgs[pendingScanQp];
+        // Scan only decides requeue/timeout. Re-read the QP's immutable limits
+        // so the next selectCandidate snapshot cannot inherit stale registers.
+        firstLimitReg <= firstLimits[pendingScanQp];
+        contLimitReg <= contLimits[pendingScanQp];
+        mrcPmtuReg <= mrcPmtus[pendingScanQp];
+        mrcReg <= False;
+        pmtuValidReg <= pmtuValids[pendingScanQp];
         phase <= RQ_SCAN_CHECK;
     endrule
     rule checkPending(running && !failed && phase == RQ_SCAN_CHECK);
@@ -542,6 +803,7 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
         Bit#(RxWindowSize) bits = pendingValid[pendingScanQp];
         bits[pendingScanIndex] = 0;
         pendingValid[pendingScanQp] <= bits;
+        pendingNonempty[pendingScanQp] <= scanPendingRemainsReg;
         finishScan;
     endrule
     rule timeoutPending(running && !failed && phase == RQ_SCAN_COMMIT && scanDisposition == RQ_SCAN_TIMEOUT);
@@ -551,6 +813,7 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
         Bit#(RxWindowSize) bits = pendingValid[pendingScanQp];
         bits[pendingScanIndex] = 0;
         pendingValid[pendingScanQp] <= bits;
+        pendingNonempty[pendingScanQp] <= scanPendingRemainsReg;
         finishScan;
     endrule
     rule agePending(running && !failed && phase == RQ_SCAN_COMMIT && scanDisposition == RQ_SCAN_AGE);
@@ -561,7 +824,7 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
         finishScan;
     endrule
     rule advanceIdleToResolve(running && !failed && phase == RQ_IDLE && !resolvePhase
-            && pendingExists && !ingressQ.notEmpty);
+            && pendingExists && !ingressQ.notEmpty && !candidateQ.notEmpty);
         resolvePhase <= True;
     endrule
 
@@ -591,10 +854,15 @@ module mkRxRqBitmapManager(RxRqBitmapManagerIfc);
     end
     method Action configure(RxQpIndex index, RxQpConfig cfg) if (!running);
         cfgs[index] <= cfg;
+        firstLimits[index] <= firstPayloadLimit(cfg.pmtu);
+        contLimits[index] <= contPayloadLimit(cfg.pmtu);
+        mrcPmtus[index] <= txPmtuBytes(cfg.pmtu);
+        pmtuValids[index] <= txPmtuBytes(cfg.pmtu) != 0;
         RxRqState initialState = unpack(0);
         initialState.ackPsn = cfg.initialPsn - 1;
         states[index] <= initialState;
         pendingValid[index] <= 0;
+        pendingNonempty[index] <= False;
     endmethod
     method Action start if (!running);
         running <= True;

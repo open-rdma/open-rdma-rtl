@@ -25,6 +25,8 @@ typedef enum { IDLE, COLLECT, EMIT_HDR, EMIT_ENTRIES } Phase deriving(Bits, Eq, 
 module mkRetxReportEngine(RetxReportEngineIfc);
     Reg#(Bit#(32)) nicSession <- mkReg(0);
     Reg#(Bit#(32)) hostSession <- mkReg(0);
+    // Global publication sequence per NIC session; QPs share this counter.
+    // uint32 serial wrap does not reset on QP epoch changes.
     Reg#(Bit#(32)) nextGen <- mkReg(0);
 
     FIFOF#(RetxSnapshotHdrHw) snapQ <- mkSizedFIFOF(4);

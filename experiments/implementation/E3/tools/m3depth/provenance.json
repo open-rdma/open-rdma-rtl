@@ -1,0 +1,35 @@
+{
+  "generator": "derive_m3depth.py",
+  "generator_sha256": "35368ed81df91fd26aafc7b5f29adfdbaacbc6985f28ba7a4fe4d4d6598acb46",
+  "production_sha256": "1fb6f81ca08667970fce6dc2253d35a3b7c78ebf8a911d5983b07d460d1bace8",
+  "scope": "M3 physical per-channel packet depth; not QP/window/journal/table mapping",
+  "variants": {
+    "1": {
+      "address_bits": 5,
+      "depth": 1,
+      "payload_bram_depth": 32,
+      "slot_bits": 1,
+      "source_sha256": {
+        "MrcTxScheduler.bsv": "0430ada056e8565ca3ecdc0cf5f66f9fe3e648b734e803985079168de0190d10"
+      }
+    },
+    "2": {
+      "address_bits": 6,
+      "depth": 2,
+      "payload_bram_depth": 64,
+      "slot_bits": 1,
+      "source_sha256": {
+        "MrcTxScheduler.bsv": "1fb6f81ca08667970fce6dc2253d35a3b7c78ebf8a911d5983b07d460d1bace8"
+      }
+    },
+    "4": {
+      "address_bits": 7,
+      "depth": 4,
+      "payload_bram_depth": 128,
+      "slot_bits": 2,
+      "source_sha256": {
+        "MrcTxScheduler.bsv": "a5eff5054111a36b166e8e7ecab4f940bf24c081f401803eec1c309235bac20e"
+      }
+    }
+  }
+}

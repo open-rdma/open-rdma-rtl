@@ -16,7 +16,10 @@ FLOW_PYTHONPATH := $(FLOW_PYTHONPATH):$(RETX_RUNTIME_DIR)
 
 include $(SHARED_MAKE_DIR)/bsv-cocotb.mk
 
-.PHONY: test test-long check-results
+.PHONY: test test-long test-replay check-results
+
+test-replay:
+	$(MAKE) run TOP=mkTestReplay TOP_FILE=tb/TestReplay.bsv SIM_TARGET=replay VERILOG_DIR=build/replay-verilog SUITE=$(SUITE) SIM=$(SIM) PYTHON=$(PYTHON) BSC=$(BSC) WAVES=$(WAVES)
 test:
 	$(MAKE) run SUITE=$(SUITE) SIM=$(SIM) PYTHON=$(PYTHON) BSC=$(BSC) WAVES=$(WAVES)
 	$(MAKE) check-results SUITE=$(SUITE) SIM=$(SIM) PYTHON=$(PYTHON)
@@ -25,4 +28,4 @@ test-long:
 	$(MAKE) test SUITE=long SIM=$(SIM) PYTHON=$(PYTHON) BSC=$(BSC) WAVES=$(WAVES)
 
 check-results:
-	$(PYTHON) -c 'import xml.etree.ElementTree as E; r=E.parse("build/cocotb/$(SIM)/results-e2e-$(SUITE).xml").getroot(); assert len(r.findall(".//testcase")) == 2 and not any(r.findall(".//"+t) for t in ("failure", "error", "skipped")), "E2E regression failed or incomplete; inspect XML/logs"; print("E2E XML: 2/2 PASS")'
+	$(PYTHON) -c 'import xml.etree.ElementTree as E; r=E.parse("build/cocotb/$(SIM)/results-e2e-$(SUITE).xml").getroot(); assert len(r.findall(".//testcase")) == 5 and not any(r.findall(".//"+t) for t in ("failure", "error", "skipped")), "E2E regression failed or incomplete; inspect XML/logs"; print("E2E XML: 5/5 PASS")'

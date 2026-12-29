@@ -1,0 +1,40 @@
+{
+  "generator": "derive_sources.py",
+  "generator_sha256": "d63ec107c6f45ea9ebc4a2dba0dc5ff02ca87c98369754d615e20ac6d7418fb9",
+  "production_TxTop_sha256": "65402e56aefce305f7fc240ac1dd20bc24aa4388ce4e4f0a6bdefac97bee547b",
+  "production_sha256": {
+    "DoorbellIngress.bsv": "275857b73af7ba6b43eb9f3a4c74da977649c03dd0bff7c3f5b3e4145a6d0fbc",
+    "TxMvp.bsv": "38caae181168d95a4506850c6c9844c0f31cc83c56193d9f7b058051760c5c84",
+    "TxMvpTypes.bsv": "25ee67c7c8f74eb27dae3553211b3036b1ecd505bf315b88de53582eeeb3c7e5",
+    "TxPacketCountPipeline.bsv": "37cd87ad291153809e519a70f4dedcbf0c643e4afd6af6bd2990b7638ebcce1f",
+    "TxTables.bsv": "b95503eb12545ecfe4bf46adf0043bff9dc1a664cf08d3d618c6c02a2d5cd6aa"
+  },
+  "variants": {
+    "v2": {
+      "pipeline_fifo_depth": 2,
+      "query_depth": 1,
+      "registered_table_snapshot_stages": 0,
+      "source_sha256": {
+        "DoorbellIngress.bsv": "275857b73af7ba6b43eb9f3a4c74da977649c03dd0bff7c3f5b3e4145a6d0fbc",
+        "E3V2Top.bsv": "0cdf35f94d6ac429160621a2879589d76ed1cba0c2c1f3424763d0f51cba0281",
+        "TxMvp.bsv": "b567acb073d1253e8e31c70c1f6b2c71ee23d3d6e6a2955b1f6d538f1d919b10",
+        "TxMvpTypes.bsv": "80a6eccfdff7505e342450c5c646d29eb6e84743aedde37c7d95f375651a31f2",
+        "TxPacketCountPipeline.bsv": "37cd87ad291153809e519a70f4dedcbf0c643e4afd6af6bd2990b7638ebcce1f",
+        "TxTables.bsv": "d1585df48e04973d249731a466124a6888e1811f049accc95e5cad8ac8b9eda0"
+      }
+    },
+    "v3": {
+      "pipeline_fifo_depth": 4,
+      "query_depth": 4,
+      "registered_table_snapshot_stages": 2,
+      "source_sha256": {
+        "DoorbellIngress.bsv": "275857b73af7ba6b43eb9f3a4c74da977649c03dd0bff7c3f5b3e4145a6d0fbc",
+        "E3V3Top.bsv": "5f6f8d8c70768f8231bfb798582489ed5855f8ec2f663dcf20ff092dd25902ee",
+        "TxMvp.bsv": "da405c2c835da25fa349d35834d9aee5e95991bd8a70aef29923ec57a51dd2ca",
+        "TxMvpTypes.bsv": "d0495b0b08a2e58c5e6a43028fe990604e37e2e5b25cc9c0c52484e1effd2258",
+        "TxPacketCountPipeline.bsv": "37cd87ad291153809e519a70f4dedcbf0c643e4afd6af6bd2990b7638ebcce1f",
+        "TxTables.bsv": "2f2b1c56d28069704574484447610d64f6a4d4bdcd574ed57e36e71f1bce838f"
+      }
+    }
+  }
+}

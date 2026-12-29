@@ -176,7 +176,7 @@ def main() -> int:
         verdict["allocator_masks_checked"] = 65536
         verdict["byte_budget_comparisons_checked"] = 524288
         for simulator in ("verilator", "icarus"):
-            for target, expected in (("core", 10), ("quartus", 2), ("benchmark", 10)):
+            for target, expected in (("core", 12), ("quartus", 2), ("benchmark", 12)):
                 name = f"test-{target}-{simulator}"
                 execute(name, ["make", "test", f"TARGET={target}", f"SIM={simulator}", f"PYTHON={sys.executable}"])
                 xml = MODULE / f"build/{target}/cocotb/{simulator}/results-{target}-short.xml"
@@ -186,7 +186,7 @@ def main() -> int:
         for simulator in ("verilator", "icarus"):
             execute(f"test-exported-{simulator}", ["make", "test-benchmark-rtl", f"SIM={simulator}", f"PYTHON={sys.executable}"])
             xml = MODULE / f"build/benchmark-rtl-test/{simulator}/results-benchmark_rtl-short.xml"
-            verdict["tests"][f"exported-{simulator}"] = verify_xml(xml, 10)
+            verdict["tests"][f"exported-{simulator}"] = verify_xml(xml, 12)
             shutil.copy2(xml, run / f"test-exported-{simulator}.xml")
         shutil.copytree(MODULE / "build/benchmark-rtl", run / "rtl")
         project = run / "project"

@@ -71,8 +71,18 @@ def timing_sdc(target_mhz: float = 400) -> str:
     return text
 
 
-def inspect_design_assistant(project: Path, target_mhz: float = 400) -> dict:
-    revision = revision_name(target_mhz)
+def report_revision(target_mhz: float, compiled_revision: str | None = None) -> str:
+    default = revision_name(target_mhz)
+    if compiled_revision is None:
+        return default
+    if not re.fullmatch(r"rx_core_\d+(?:p\d+)?mhz", compiled_revision):
+        raise ValueError("Invalid compiled RX revision")
+    return compiled_revision
+
+
+def inspect_design_assistant(project: Path, target_mhz: float = 400,
+                             compiled_revision: str | None = None) -> dict:
+    revision = report_revision(target_mhz, compiled_revision)
     output = project / "output_files"
     text = (output / f"{revision}.tq.drc.signoff.rpt").read_text()
     rules = {}
@@ -120,8 +130,11 @@ def inspect_design_assistant(project: Path, target_mhz: float = 400) -> dict:
 
 
 def inspect_reports(project: Path, target_mhz: float = 400,
-                    setup_margin_goal_ns: float = 0) -> dict:
-    revision = revision_name(target_mhz)
+                    setup_margin_goal_ns: float = 0,
+                    compiled_revision: str | None = None) -> dict:
+    # Routed snapshots can be re-signed at a new clock without renaming their
+    # compiled database. SDC and frequency gates still use the actual target.
+    revision = report_revision(target_mhz, compiled_revision)
     if not math.isfinite(setup_margin_goal_ns) or setup_margin_goal_ns < 0:
         raise ValueError("Setup margin goal must be finite and nonnegative")
     sdc = (project / f"{revision}.sdc").read_text()
@@ -211,7 +224,7 @@ def inspect_reports(project: Path, target_mhz: float = 400,
     if len(pending_banks) != 1:
         problems.append("Expected complete 64x217 M6 pending-packet M20K memory")
     timing_passed = not problems
-    design_assistant = inspect_design_assistant(project, target_mhz)
+    design_assistant = inspect_design_assistant(project, target_mhz, compiled_revision)
     problems.extend(design_assistant["problems"])
     worst_setup = min(float(r["slack_ns"]) for r in rows if r["check"] == "setup")
     worst_hold = min(float(r["slack_ns"]) for r in rows if r["check"] == "hold")
@@ -234,6 +247,8 @@ def main() -> int:
     parser.add_argument("--bsc", default=os.getenv("BSC", "bsc"))
     parser.add_argument("--run-root", type=Path, default=MODULE / "build/timing-iterations")
     parser.add_argument("--inspect-project", type=Path)
+    parser.add_argument("--inspect-revision",
+                        help="Compiled database revision for re-signed routed snapshots; inspect only")
     parser.add_argument("--target-mhz", type=float, default=400)
     parser.add_argument("--setup-margin-ns", type=float, default=0,
                         help="Desired setup headroom; reported separately from frequency pass")
@@ -247,8 +262,11 @@ def main() -> int:
             or not math.isfinite(args.fit_margin_ns) or not 0 <= args.fit_margin_ns < clock_period_ns(args.target_mhz)
             or args.seed < 1):
         parser.error("Margins must be finite/nonnegative, fit margin below one period, seed positive")
+    if args.inspect_revision and not args.inspect_project:
+        parser.error("--inspect-revision requires --inspect-project")
     if args.inspect_project:
-        result = inspect_reports(args.inspect_project.resolve(), args.target_mhz, args.setup_margin_ns)
+        result = inspect_reports(args.inspect_project.resolve(), args.target_mhz,
+                                 args.setup_margin_ns, args.inspect_revision)
         print(json.dumps(result, indent=2))
         return 0 if result["passed"] else 2
     run_root = args.run_root.resolve()
@@ -298,6 +316,11 @@ def main() -> int:
         if "PASS: 2228224 radix4 quotient/remainder cases checked" not in (run / "test-m6-divide.log").read_text():
             raise RuntimeError("Radix4 arithmetic verification did not finish")
         verdict["division_reference_cases_checked"] = 2228224
+        execute("test-m8-psn-lifetime", ["make", "-C", str(module_dirs()[8]), "test-psn-lifetime",
+                                       f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
+        if "PASS: 8388610 consecutive retires preserve queued and late ordered flags" not in (run / "test-m8-psn-lifetime.log").read_text():
+            raise RuntimeError("Ordered PSN lifetime regression did not finish")
+        verdict["ordered_psn_lifetime_retires_checked"] = 8388610
         execute("production-verilog", ["make", "production-verilog", f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
         execute("export-rtl", [sys.executable, "tools/export_quartus.py", "--bsc", args.bsc,
                                "--reference-tools", str(module_dirs()[1] / "tools"),
@@ -324,17 +347,22 @@ def main() -> int:
             execute(f"test-m4-core-{simulator}", ["make", "-C", str(module_dirs()[4]),
                     "test", "TARGET=core", f"SIM={simulator}", f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
             m4_xml = module_dirs()[4] / f"build/core/cocotb/{simulator}/results-core-short.xml"
-            verdict["tests"][f"m4-core-{simulator}"] = verify_xml(m4_xml, 10)
+            verdict["tests"][f"m4-core-{simulator}"] = verify_xml(m4_xml, 12)
             shutil.copy2(m4_xml, run / f"test-m4-core-{simulator}.xml")
+            execute(f"test-m5-core-{simulator}", ["make", "-C", str(module_dirs()[5]),
+                    "test-long", f"SIM={simulator}", f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
+            m5_xml = module_dirs()[5] / f"build/cocotb/{simulator}/results-default-long.xml"
+            verdict["tests"][f"m5-core-{simulator}"] = verify_xml(m5_xml, 8)
+            shutil.copy2(m5_xml, run / f"test-m5-core-{simulator}.xml")
             execute(f"test-m6-core-{simulator}", ["make", "-C", str(module_dirs()[6]),
                     "test-long", f"SIM={simulator}", f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
             m6_xml = module_dirs()[6] / f"build/cocotb/{simulator}/results-default-long.xml"
-            verdict["tests"][f"m6-core-{simulator}"] = verify_xml(m6_xml, 16)
+            verdict["tests"][f"m6-core-{simulator}"] = verify_xml(m6_xml, 18)
             shutil.copy2(m6_xml, run / f"test-m6-core-{simulator}.xml")
             execute(f"test-m7-core-{simulator}", ["make", "-C", str(module_dirs()[7]),
                     "test", f"SIM={simulator}", f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
             m7_xml = module_dirs()[7] / f"build/cocotb/{simulator}/results-default-short.xml"
-            verdict["tests"][f"m7-core-{simulator}"] = verify_xml(m7_xml, 11)
+            verdict["tests"][f"m7-core-{simulator}"] = verify_xml(m7_xml, 26)
             shutil.copy2(m7_xml, run / f"test-m7-core-{simulator}.xml")
             execute(f"test-m8-core-{simulator}", ["make", "-C", str(module_dirs()[8]),
                     "test", f"SIM={simulator}", f"PYTHON={sys.executable}", f"BSC={args.bsc}"])

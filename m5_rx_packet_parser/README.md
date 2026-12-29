@@ -4,11 +4,13 @@
 
 生产入口为 `src/RxPacketParser.bsv` 的 `mkRxPacketParser`，保持四 lane 的原接口与 legacy wire 行为。新增的 `synth/RxPacketParserTimingTop.bsv` 只负责独立综合和测试，**不要用窄测试接口替换生产 RX 数据通路**。
 
+实验性 `WIRE_MRC_IPV4_ECMP_NO_ICRC` 的 M5 数据平面解析已加入同一生产入口：支持 `0xC6..0xCA` 数据 opcode、EV entropy source port、动态非零 outer destination、74 字节本地 MRC header、RETH `ADDR/RKEY/MSGLEN`、BTH pad 剥离与零值校验、METH reserved 校验和 ECN observation。M5 的 MRC 物理帧上限为 **4173 byte（74 + 4096 + 最多 3 BTH pad）**；实际 TX 的 4096-byte PMTU payload 已四字节对齐，oracle 帧为 **4170 byte / pad=0**。M5 保留严格 pad 数量公式，因此合成的 4173-byte/pad=3 + 4096-byte payload 必须作为 BAD_HEADER 拒绝，不能因 M4 物理容量足够而放行。M5 单独保留 legacy **4138-byte 逻辑帧上限**，并继续限制 legacy 首个 Write payload 为 4068 byte。该本地 profile 对所有 MRC opcode 都保留 BTH+METH+RETH，不是标准 54 字节 continuation framing；RX 接受任意非零目的 IP，不做 64 个别名的 allowlist。M5 解析通过不等于 M4-M8 集成、CQE、标准 MRC 互操作或板级验证已经通过。
+
 原始宽接口仅数据就有 4481 位，直接设置为 FPGA 顶层会把模块间连接当作外部引脚。本测试顶层生成 **81 位顶层端口**（44 输入、37 输出，含 CLK/RST_N；常量端口可能在后续优化中减少），而不是把完整 header/descriptor 展平到封装引脚。
 
 400 MHz 对应 **2.500 ns**。仿真、BSC 编译、Analysis & Synthesis 成功、引脚数下降，都不等于时序合格。必须检查指定器件/速度等级上 post-fit 的全部相关 corner、setup/hold、适用的 recovery/removal、minimum pulse width 和未约束路径。
 
-本机最终 **IP 级 400 MHz post-fit 已通过**：示例器件 `AGIB027R31B1E2VR0`，5 个 corner 最差 setup +0.293 ns、hold 0.000 ns。仅适用于同片共用时钟树的虚拟引脚环境，详见[本机验证记录](#本机验证记录)，不是板级 GPIO 签核。
+本机历史 legacy parser 快照的 **IP 级 400 MHz post-fit 已通过**：示例器件 `AGIB027R31B1E2VR0`，5 个 corner 最差 setup +0.293 ns、hold 0.000 ns。仅适用于同片共用时钟树的虚拟引脚环境，详见[本机验证记录](#本机验证记录)，不是板级 GPIO 签核。新增 MRC 解析与最大帧改动后尚未重新签核，不得把该历史结果用于当前 RTL。
 
 ## 时序改动
 
@@ -30,7 +32,7 @@ M5 现在有以下真实 FIFO/寄存器边界，未修改共享 TX checksum 函�
 
 增加了解析延迟和中间寄存器，但四个 lane 独立推进；在输出可消费时，目标为每 lane 每周期一帧（II=1）。DATA 不生成 release；ACK/error 产生 release；CE 与对应数据/反馈保持原子路由。保留 backpressure，不丢弃拥塞输出。
 
-不新增 IPv4 options/VLAN/IPv6/MRC 实验 wire/ICRC 能力。M5 只消费 M4 提供的前 96 字节 header 快照，不读取或保存 payload RAM；本封装不是 M4/M5/M7 集成或板级网络收发测试。
+不新增 IPv4 options/VLAN/IPv6/ICRC 能力。实验 MRC wire 的 M5 解析能力仅限上文列出的本地 profile，不表示标准 MRC 互操作。M5 只消费 M4 提供的前 96 字节 header 快照，不读取或保存 payload RAM。BTH pad 字节只有落在该快照内时才由 M5 校验零值；超出快照的长帧 pad 内容必须由下游 payload 路径校验，M5 只校验 pad 数量与帧长度一致性，不能把 header 快照之外的存储当作可见 pad。本模块测试本身不是 M4/M5/M7 集成或板级网络收发测试。
 
 ## 构建与功能回归
 
@@ -45,7 +47,7 @@ make -C m5_rx_packet_parser test SIM=icarus PYTHON="$PY"
 make -C m5_rx_packet_parser test-timing SIM=icarus PYTHON="$PY"
 ```
 
-`test` 使用原宽接口，覆盖 checksum 差分、长度/补零边界、配置切换、四 lane 连续吞吐、各类输出停顿及释放语义。`test-timing` 检查窄命令、完整结果分片、错误命令、BUSY/EMPTY 和输入/输出反压恢复。两个目标都校验 cocotb XML，避免 simulator 退出码为 0 而实际 testcase 已失败。
+`test` 使用原宽接口，覆盖 checksum 差分、长度/补零边界、配置切换、四 lane 连续吞吐、各类输出停顿及释放语义。新增 MRC 最大 PMTU 用例使用真实 Python TX oracle，覆盖 4170-byte 实际帧接受、4173-byte 合成 pad=3 拒绝、4174-byte 拒绝及 73-byte malformed short MRC；legacy 4138/4139 边界另有独立回归。`test-timing` 检查窄命令、完整结果分片、错误命令、BUSY/EMPTY 和输入/输出反压恢复。两个目标都校验 cocotb XML，避免 simulator 退出码为 0 而实际 testcase 已失败。
 
 本模块 long 目标复用同一测试集，不宣称额外 long 压力覆盖。RX/E2E 使用共享集成 build，多个会话执行时必须串行协调。
 
@@ -138,7 +140,7 @@ export_assignments
 - `clocks.rpt`、`applied_constraints.rpt`：实际时钟与生效 SDC，便于复查 reference pin 和接口假设。
 - `corner*_unconstrained.rpt`、`corner*_check_timing.rpt`：约束完整性。
 
-`quartus-fit` 会因工具错误、负 setup/hold/recovery/removal/pulse-width slack 或约束遗漏返回失败；报告格式不识别也会失败，不会静默放行。物理 I/O 路径不满足 400 MHz 时，不能把它们全部设为 false path 后宣布板级通过。即使 parser 内部 Fmax 达标，也不能据此承诺 32-bit GPIO 可在真实板卡以该速率可靠通信。
+`quartus-fit` 会因工具错误、负 setup/hold/recovery/removal/pulse-width slack 或约束遗漏返回失败；报告格式不识别也会失败，不会静默放行。物理 I/O 路径不满足 400 MHz 时，不能把它们全部设为 false path 后宣布板级通过。即使 parser 内部 Fmax 达标，也不能据此承诺 32-bit GPIO 可在真实板卡以该速率可靠通信。M5 的 4173-byte MRC 常量选择改动后未重新跑 Quartus/STA；历史 400 MHz 记录不自动覆盖此改动。
 
 ## 窄口测试协议
 

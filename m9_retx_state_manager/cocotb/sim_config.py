@@ -1,2 +1,2 @@
-"""M9 Retx state manager 仿真目标；long 暂与 short 等价。"""
-TARGETS = {"default": {"hdl_toplevel": "mkTestM9", "short_modules": ("tests.test_state",), "long_modules": ("tests.test_state",)}}
+"""M9 state manager: finite scenarios plus sustained resource lifetimes."""
+TARGETS = {"default": {"hdl_toplevel": "mkTestM9", "short_modules": ("tests.test_state", "tests.test_lifetime"), "long_modules": ("tests.test_state", "tests.test_lifetime")}}

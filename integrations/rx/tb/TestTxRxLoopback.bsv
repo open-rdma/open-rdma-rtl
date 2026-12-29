@@ -20,6 +20,9 @@ interface TestTxRxLoopback;
     interface PipeOut#(TxCommit) txCommit;
     interface PipeIn#(MrcSourceProfileConfig) txSourceRouteConfigIn;
     interface PipeOut#(TxEgressEvent) txEgress;
+    interface PipeIn#(MrcEvEntryConfig) txEvEntryConfigIn;
+    interface PipeIn#(MrcPathTableEntry) txPathTableConfigIn;
+    interface PipeIn#(MrcPortStatusUpdate) txPortStatusIn;
     method Action configureEpoch(RxEpoch value);
     method Action configureNetwork(RxNetworkConfig cfg);
     method Action configureQp0(RxQpConfig cfg);
@@ -64,6 +67,9 @@ module mkTestTxRxLoopback(TestTxRxLoopback);
     interface txCommit = m3.txCommitOut;
     interface txSourceRouteConfigIn = m3.sourceRouteConfigIn;
     interface txEgress = m3.txEgressOut;
+    interface txEvEntryConfigIn = m3.evEntryConfigIn;
+    interface txPathTableConfigIn = m3.pathTableConfigIn;
+    interface txPortStatusIn = m3.portStatusIn;
     method Action configureEpoch(RxEpoch value); rx.configureEpoch(value); endmethod
     method Action configureNetwork(RxNetworkConfig cfg); rx.configureNetwork(cfg); endmethod
     method Action configureQp0(RxQpConfig cfg); rx.configureQp(0, cfg); endmethod

@@ -12,18 +12,21 @@ interface SubmissionFrontendIfc;
     interface PipeIn#(DecodedGdrpSubmission) submissionIn;
     interface ClientP#(SlotQueryReq, SlotQueryResp) slotQuery;
     interface PipeOut#(TxWorkRequest) workRequestOut;
+    method Action configureProfile(Bool value);
 endinterface
 
 module mkSubmissionFrontend(SubmissionFrontendIfc);
     // Main pipeline: decoded submission -> Slot-joined work request.
     // pendingQ keeps each submission aligned with the ordered Slot response.
     FIFOF#(DecodedGdrpSubmission) submissionQ <- mkSizedFIFOF(2);
+    Reg#(Bool) mrcProfileValue <- mkReg(False);
     FIFOF#(DecodedGdrpSubmission) pendingQ <- mkSizedFIFOF(2);
     FIFOF#(TxWorkRequest) workQ <- mkSizedFIFOF(2);
 
     // Slot Table side service: keep the request/response pair together.
     FIFOF#(SlotQueryReq) slotReqQ <- mkSizedFIFOF(2);
     FIFOF#(SlotQueryResp) slotRespQ <- mkSizedFIFOF(2);
+    FIFOF#(Bool) profileQ <- mkSizedFIFOF(2);
 
     rule issueSlotQuery;
         let req = submissionQ.first;
@@ -38,6 +41,7 @@ module mkSubmissionFrontend(SubmissionFrontendIfc);
         submissionQ.deq;
         pendingQ.enq(req);
         slotReqQ.enq(SlotQueryReq { slotId: slotId });
+        profileQ.enq(mrcProfileValue);
     endrule
 
     rule completeSlotQuery;
@@ -60,6 +64,8 @@ module mkSubmissionFrontend(SubmissionFrontendIfc);
         dynamicAssert(!txAddressOverflows(slot.remoteBase, resolvedLen), "TX MVP remote address overflows");
         pendingQ.deq;
         slotRespQ.deq;
+        let requestMrcProfile = profileQ.first;
+        profileQ.deq;
         workQ.enq(TxWorkRequest {
             qpn: req.qpn,
             slotId: slotId,
@@ -68,13 +74,17 @@ module mkSubmissionFrontend(SubmissionFrontendIfc);
             localOffset: slot.localOffset,
             remoteAddr: slot.remoteBase,
             len: resolvedLen,
-            remoteKey: slot.remoteKey
+            remoteKey: slot.remoteKey,
+            mrcProfile: requestMrcProfile
         });
     endrule
 
     interface submissionIn = toPipeIn(submissionQ);
     interface slotQuery = toClientP(toPipeOut(slotReqQ), toPipeIn(slotRespQ));
     interface workRequestOut = toPipeOut(workQ);
+    method Action configureProfile(Bool value);
+        mrcProfileValue <= value;
+    endmethod
 endmodule
 
 interface ProcessSubmissionIfc;
@@ -131,9 +141,11 @@ module mkProcessSubmission(ProcessSubmissionIfc);
             localVa: truncate(localVaWide),
             mrBaseVa: mr.baseVa,
             pgtOffset: mr.pgtOffset,
-            pageShift: mr.pageShift
+            pageShift: mr.pageShift,
+            mrcProfile: work.mrcProfile
         });
-        qpReqQ.enq(QpReserveReq { qpn: work.qpn, len: work.len });
+        qpReqQ.enq(QpReserveReq { qpn: work.qpn, len: work.len,
+                                  mrcProfile: work.mrcProfile });
     endrule
 
     rule completeQpReserve;
@@ -155,6 +167,7 @@ module mkProcessSubmission(ProcessSubmissionIfc);
             mrBaseVa: admitted.mrBaseVa,
             pgtOffset: admitted.pgtOffset,
             pageShift: admitted.pageShift,
+            mrcProfile: admitted.mrcProfile,
             remoteAddr: work.remoteAddr,
             len: work.len,
             remoteKey: work.remoteKey
@@ -287,6 +300,7 @@ module mkAddressTranslator(AddressTranslatorIfc);
             startPsn: parsed.startPsn,
             psnCount: parsed.psnCount,
             messageLength: parsed.len,
+            mrcProfile: parsed.mrcProfile,
             physicalAddr: truncate(physicalWide),
             remoteAddr: pending.currentRemoteAddr,
             len: pending.fragmentLen,
@@ -365,6 +379,7 @@ module mkPhysicalDmaBurstSplitter(PhysicalDmaBurstSplitterIfc);
             startPsn: page.startPsn,
             psnCount: page.psnCount,
             messageLength: page.messageLength,
+            mrcProfile: page.mrcProfile,
             dmaSeq: nextDmaSeq,
             physicalAddr: preparedPhysical,
             remoteAddr: preparedRemote,
@@ -393,6 +408,7 @@ interface TxMvpIfc;
 
     interface PipeIn#(DecodedGdrpSubmission) submissionIn;
     interface PipeOut#(TxDmaReadRequest) dmaReadReqOut;
+    method Action configureProfile(Bool value);
 endinterface
 
 (* synthesize *)
@@ -528,6 +544,7 @@ module mkTxMvp(TxMvpIfc);
 
     interface submissionIn = frontend.submissionIn;
     interface dmaReadReqOut = burstSplitter.dmaReadReqOut;
+    method Action configureProfile(Bool value) = frontend.configureProfile(value);
 endmodule
 
 endpackage

@@ -3,13 +3,20 @@ import Vector::*;
 import FIFOF::*;
 import BRAM::*;
 import GetPut::*;
+import RWire::*;
+import Assert::*;
 import CommonTypes::*;
 import RxTypes::*;
 
 Integer rxBufferQueueDepth = 4;
 Integer rxBufferReleaseQueueDepth = 8;
-Integer rxBufferMaxFrameBytes = 4138;
-Integer rxBufferBankWords = (valueOf(RxFrameBeats) + 1) / 2;
+// Physical frame bytes, including the local MRC 74-byte header, 4096-byte
+// payload, and worst-case three BTH pad bytes. Legacy logical 4138 stays in M5.
+Integer rxBufferMaxFrameBytes = 4173;
+Integer rxBufferMaxFrameLength = rxBufferMaxFrameBytes;
+// 131 beats need 66 words in each even/odd bank per slot.
+Integer rxBufferBankWords = 66;
+Integer rxBufferMaxFrameBeats = 131;
 
 typedef struct {
     RxWireBeat beat;
@@ -39,10 +46,10 @@ typedef struct {
     Bool odd;
 } RxBufferReadPlan deriving(Bits, Eq, FShow);
 
-// 每 bank 每槽 65 word，避免把每槽补齐到 128 word 而浪费 RAM。
-function Bit#(11) rxBufferBankAddress(RxPayloadSlot slot, Bit#(8) index);
-    Bit#(11) base = (zeroExtend(slot) << 6) + zeroExtend(slot);
-    return base + zeroExtend(index >> 1);
+// 每 bank 每槽 66 word，覆盖 131 个 256-bit beat，避免补齐到 128 word。
+function Bit#(11) rxBufferBankAddress(RxPayloadSlot slot, Bit#(9) index);
+    Bit#(11) base = zeroExtend(slot) * fromInteger(rxBufferBankWords);
+    return base + zeroExtend(index[8:1]);
 endfunction
 
 function Bit#(2) rxFirstFree4(Bit#(4) freeBits);
@@ -108,6 +115,27 @@ module mkRxPortBuffer#(RxLaneId lane)(RxPortBufferIfc);
     FIFOF#(RxBufferReadSnapshot) readSnapshotQ <- mkFIFOF;
     FIFOF#(RxBufferReadPlan) readPlanQ <- mkSizedFIFOF(rxBufferQueueDepth);
     FIFOF#(RxBufferReadPlan) readPendingQ <- mkSizedFIFOF(rxBufferQueueDepth);
+    // Only reads of the retiring slot delay its reuse. Responses already
+    // copied into readResponseQ no longer depend on the payload RAM.
+    Vector#(RxPayloadSlots, Reg#(Bit#(4))) slotReads <- replicateM(mkReg(0));
+    RWire#(RxPayloadSlot) readStarted <- mkRWire;
+    RWire#(RxPayloadSlot) readFinished <- mkRWire;
+    for (Integer i = 0; i < valueOf(RxPayloadSlots); i = i + 1) begin
+        rule trackSlotReads;
+            let started = readStarted.wget;
+            let finished = readFinished.wget;
+            Bool add = isValid(started) && fromMaybe(0, started) == fromInteger(i);
+            Bool remove = isValid(finished) && fromMaybe(0, finished) == fromInteger(i);
+            if (add && !remove) begin
+                dynamicAssert(slotReads[i] < 10, "M4 read ownership overflow");
+                slotReads[i] <= slotReads[i] + 1;
+            end
+            else if (remove && !add) begin
+                dynamicAssert(slotReads[i] != 0, "M4 read ownership underflow");
+                slotReads[i] <= slotReads[i] - 1;
+            end
+        endrule
+    end
 
     BRAM_Configure ramConfig = defaultValue;
     ramConfig.memorySize = valueOf(RxPayloadSlots) * rxBufferBankWords;
@@ -133,7 +161,7 @@ module mkRxPortBuffer#(RxLaneId lane)(RxPortBufferIfc);
     Reg#(Bool) frameValid <- mkReg(True);
     Reg#(RxPayloadSlot) currentSlot <- mkReg(0);
     Reg#(RxPayloadGeneration) currentGeneration <- mkReg(0);
-    Reg#(Bit#(8)) wordIndex <- mkReg(0);
+    Reg#(Bit#(9)) wordIndex <- mkReg(0);
     Reg#(Bit#(14)) byteCount <- mkReg(0);
     // Parallel remaining-byte accounting removes the wide sum from frame-valid.
     Reg#(Bit#(13)) byteBudget <- mkReg(fromInteger(rxBufferMaxFrameBytes));
@@ -186,18 +214,15 @@ module mkRxPortBuffer#(RxLaneId lane)(RxPortBufferIfc);
         payloadWriteQ.deq;
     endrule
 
-    // A registered phase separates release arbitration from the ingress enable.
-    // New reads stop as soon as releaseQ is nonempty; already validated reads drain.
+    // The head stays fixed until commit. Freeze only new uses of that slot;
+    // unrelated slots can continue while its validated reads drain.
     rule beginRelease(!releasing && releaseQ.notEmpty);
+        releaseTag <= releaseQ.first.tag;
         releasing <= True;
     endrule
 
-    // Hold the release FIFO head until commit. Once reads have drained, slot
-    // state cannot change while releasing, so the validated tag stays current.
-    rule prepareRelease(releasing && !releasePrepared && !readSnapshotQ.notEmpty
-            && !readPlanQ.notEmpty && !readPendingQ.notEmpty);
-        let tag = releaseQ.first.tag;
-        releaseTag <= tag;
+    rule prepareRelease(releasing && !releasePrepared && slotReads[releaseTag.slot] == 0);
+        let tag = releaseTag;
         releaseValid <= tag.lane == lane && occupied[tag.slot] == 1
             && generations[tag.slot] == tag.generation;
         releasePrepared <= True;
@@ -236,7 +261,8 @@ module mkRxPortBuffer#(RxLaneId lane)(RxPortBufferIfc);
         ingressErrorQ.deq;
     endrule
 
-    rule assemble(!releasing && (active || inQ.first.beat.sof == 0
+    rule assemble((!releasing || (active ? currentSlot : allocationSlot) != releaseTag.slot)
+            && (active || inQ.first.beat.sof == 0
             || (allocationReady && allocationAvailable)));
         let checked = inQ.first;
         let beat = checked.beat;
@@ -254,10 +280,10 @@ module mkRxPortBuffer#(RxLaneId lane)(RxPortBufferIfc);
                 RxPayloadGeneration generation = starts
                     ? (active ? generations[slot] + 1 : allocationGeneration)
                     : currentGeneration;
-                Bit#(8) index = starts ? 0 : wordIndex;
+                Bit#(9) index = starts ? 0 : wordIndex;
                 Bit#(14) total = (starts ? 0 : byteCount) + zeroExtend(checked.validBytes);
                 Bool validBeat = checked.validEncoding
-                    && index < fromInteger(valueOf(RxFrameBeats))
+                    && index < fromInteger(rxBufferMaxFrameBeats)
                     && (starts || rxBufferBytesFit(byteBudget, checked.validBytes));
                 Bool validNow = (starts ? True : frameValid) && validBeat;
                 Bit#(256) h0 = starts ? 0 : header0;
@@ -266,7 +292,7 @@ module mkRxPortBuffer#(RxLaneId lane)(RxPortBufferIfc);
                 if (index == 0) h0 = beat.data;
                 if (index == 1) h1 = beat.data;
                 if (index == 2) h2 = beat.data;
-                if (index < fromInteger(valueOf(RxFrameBeats))) begin
+                if (index < fromInteger(rxBufferMaxFrameBeats)) begin
                     payloadWriteQ.enq(RxBufferWritePlan{
                         address:rxBufferBankAddress(slot, index), data:beat.data,
                         odd:index[0] == 1, publishFrame:beat.eof == 1 && validNow});
@@ -280,7 +306,7 @@ module mkRxPortBuffer#(RxLaneId lane)(RxPortBufferIfc);
                 Bit#(8) nextBeats = 0;
                 if (beat.eof == 1) begin
                     if (validNow) begin
-                        Bit#(8) beats = index + 1;
+                        Bit#(8) beats = truncate(index + 1);
                         writeBeats = True;
                         nextBeats = beats;
                         frameReadyQ.enq(RxBufferedFrame{tag:RxPayloadTag{lane:lane,
@@ -336,10 +362,11 @@ module mkRxPortBuffer#(RxLaneId lane)(RxPortBufferIfc);
         end
     endrule
 
-    // Snapshot slot metadata before range/address arithmetic. Releases drain
-    // this queue too, so a validated tag cannot race slot reuse between stages.
-    rule snapshotRead(!releaseQ.notEmpty);
+    // Snapshot metadata before address arithmetic. A release waits for all
+    // validated reads of its own slot before changing that slot's generation.
+    rule snapshotRead(!releasing || readQ.first.tag.slot != releaseTag.slot);
         let request = readQ.first;
+        readStarted.wset(request.tag.slot);
         readQ.deq;
         let tag = request.tag;
         readSnapshotQ.enq(RxBufferReadSnapshot{request:request,
@@ -360,8 +387,8 @@ module mkRxPortBuffer#(RxLaneId lane)(RxPortBufferIfc);
         Bit#(8) evenIndex = odd && hasHigh ? truncate(nextIndex) : request.wordIndex;
         readPlanQ.enq(RxBufferReadPlan{request:request, valid:validTag,
             hasHigh:hasHigh, odd:odd,
-            evenAddress:rxBufferBankAddress(tag.slot, evenIndex),
-            oddAddress:rxBufferBankAddress(tag.slot, request.wordIndex)});
+            evenAddress:rxBufferBankAddress(tag.slot, zeroExtend(evenIndex)),
+            oddAddress:rxBufferBankAddress(tag.slot, zeroExtend(request.wordIndex))});
         if (!validTag)
             readErrorQ.enq(RxError{qpn:0, psn:0, code:RX_BUFFER_BAD_TAG});
     endrule
@@ -380,6 +407,7 @@ module mkRxPortBuffer#(RxLaneId lane)(RxPortBufferIfc);
 
     rule captureInvalidRead(!readPendingQ.first.valid);
         let plan = readPendingQ.first;
+        readFinished.wset(plan.request.tag.slot);
         readPendingQ.deq;
         readResponseQ.enq(RxPayloadReadResponse{tag:plan.request.tag,
             wordIndex:plan.request.wordIndex, low:0, high:0, valid:False});
@@ -387,6 +415,7 @@ module mkRxPortBuffer#(RxLaneId lane)(RxPortBufferIfc);
 
     rule captureRead(readPendingQ.first.valid);
         let plan = readPendingQ.first;
+        readFinished.wset(plan.request.tag.slot);
         readPendingQ.deq;
         let evenWord <- evenPayload.portB.response.get;
         let oddWord <- oddPayload.portB.response.get;

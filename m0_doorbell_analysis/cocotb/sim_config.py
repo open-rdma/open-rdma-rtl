@@ -47,6 +47,12 @@ TARGETS = {
         "verilog_dir": "build/packet_count/verilog",
         "cocotb_dir": "build/packet_count/cocotb",
     },
+    "profile_snapshot": {
+        "hdl_toplevel": "mkTestProfileSnapshot",
+        "short_modules": ("tests.tx.test_profile_snapshot",),
+        "verilog_dir": "build/profile_snapshot/verilog",
+        "cocotb_dir": "build/profile_snapshot/cocotb",
+    },
     "benchmark": {
         "hdl_toplevel": "mkDoorbellBenchmark",
         "short_modules": ("tests.doorbell.test_tx",),
@@ -59,6 +65,18 @@ TARGETS = {
         "short_modules": ("tests.doorbell.test_tx",),
         "verilog_dir": "build/benchmark-rtl/rtl",
         "cocotb_dir": "build/benchmark-rtl-test",
+    },
+    "doorbell_token": {
+        "hdl_toplevel": "mkTestDoorbellTxMvp",
+        "negative_modules": ("tests.doorbell.test_token_assertions",),
+        "verilog_dir": "build/doorbell/verilog",
+        "cocotb_dir": "build/doorbell/cocotb",
+        "negative_case_env": "M0_DOORBELL_NEGATIVE_CASE",
+        "negative_sentinel_prefix": "M0_DOORBELL_ASSERTION_DID_NOT_FIRE_",
+        "negative_cases": {
+            "nonzero_flags": "TX MVP token flags must be zero",
+            "nonzero_opcode": "TX MVP only supports WRITE_RELAXED",
+        },
     },
     "doorbell": {
         "hdl_toplevel": "mkTestDoorbellTxMvp",

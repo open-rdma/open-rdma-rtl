@@ -88,6 +88,17 @@ test-psn-compare: preflight
 		-e mkTestRxOrderedPsnCompare -o build/psn-compare/test-psn-compare
 	build/psn-compare/test-psn-compare
 
+.PHONY: test-psn-lifetime
+test-psn-lifetime: preflight
+	mkdir -p build/psn-lifetime
+	$(BSC) $(BSC_FLAGS) -sim -p $(BSC_PATH) -bdir build/psn-lifetime \
+		-simdir build/psn-lifetime -info-dir build/psn-lifetime \
+		-g mkTestRxOrderedPsnLifetime tb/TestRxOrderedPsnLifetime.bsv
+	$(BSC) -sim -p $(BSC_PATH) -bdir build/psn-lifetime -simdir build/psn-lifetime \
+		-e mkTestRxOrderedPsnLifetime -o build/psn-lifetime/test-psn-lifetime
+	build/psn-lifetime/test-psn-lifetime > build/psn-lifetime/simulation.log
+	$(PYTHON) -c 'from pathlib import Path; text=Path("build/psn-lifetime/simulation.log").read_text(); print(text); assert "PASS: 8388610 consecutive retires preserve queued and late ordered flags" in text'
+
 timing-iteration:
 	$(PYTHON) tools/timing_iteration.py --family "$(QUARTUS_FAMILY)" \
 		--device "$(QUARTUS_DEVICE)" --seed "$(QUARTUS_SEED)" --run-root "$(TIMING_RUN_ROOT)"

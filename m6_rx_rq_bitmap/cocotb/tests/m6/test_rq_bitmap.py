@@ -22,6 +22,12 @@ from openrdma_flow_tb.rx.model.wire import OP_WRITE_FIRST, OP_WRITE_LAST, OP_WRI
 
 
 RKEY = 0x12345678
+# Local WIRE_MRC_IPV4_ECMP_NO_ICRC normal-Write subset. These literals avoid
+# changing the shared Python model (the M6 tests exercise the parsed seam).
+OP_MRC_WRITE_FIRST = 0xC6
+OP_MRC_WRITE_MIDDLE = 0xC7
+OP_MRC_WRITE_LAST = 0xC8
+OP_MRC_WRITE_ONLY = 0xCA
 
 
 def qp_config(qpn: int, initial_psn: int, pmtu: int = 0) -> RxQpConfig:
@@ -49,9 +55,17 @@ def parsed(
     rkey: int = 0,
     message_bytes: int = 0,
     generation: int = 0,
+    first: bool | None = None,
+    last: bool | None = None,
 ) -> RxParsedPacket:
-    first = opcode in (OP_WRITE_FIRST, OP_WRITE_ONLY)
-    last = opcode in (OP_WRITE_LAST, OP_WRITE_ONLY)
+    if first is None:
+        first = opcode in (
+            OP_WRITE_FIRST, OP_WRITE_ONLY, OP_MRC_WRITE_FIRST, OP_MRC_WRITE_ONLY,
+        )
+    if last is None:
+        last = opcode in (
+            OP_WRITE_LAST, OP_WRITE_ONLY, OP_MRC_WRITE_LAST, OP_MRC_WRITE_ONLY,
+        )
     return RxParsedPacket(
         payloadTag=tag(lane, psn & 0xF, generation),
         lane=lane,
@@ -59,7 +73,9 @@ def parsed(
         psn=psn & 0xFFFFFF,
         opcode=opcode,
         ecn=0,
-        payloadStart=70 if first else 54,
+        payloadStart=(74 if opcode in (
+            OP_MRC_WRITE_FIRST, OP_MRC_WRITE_ONLY,
+        ) else 70) if first else 54,
         payloadBytes=payload_bytes,
         remoteAddr=remote_addr if first else 0,
         rkey=rkey if first else 0,
@@ -406,6 +422,183 @@ async def test_whole_message_physical_overflow_fails_before_commit(dut):
     assert int(progress.ackPsn) == 49
 
 
+@cocotb.test()
+async def test_mrc_513_out_of_order_full_pmtu_reaches_dma(dut):
+    """Exact local experimental MRC semantics: [256, 256, 1], PSNs wrap."""
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    await tb.initialize([qp_config(7, 0xFFFFFE)])
+    first = parsed(
+        0, 0xFFFFFE, OP_MRC_WRITE_FIRST, 256,
+        remote_addr=0x2000, rkey=RKEY, message_bytes=513,
+    )
+    middle = parsed(3, 0xFFFFFF, OP_MRC_WRITE_MIDDLE, 256)
+    last = parsed(1, 0, OP_MRC_WRITE_LAST, 1)
+    # LAST and MIDDLE arrive before FIRST and on different lanes.
+    for packet in (last, middle, first):
+        await pipe_put(tb.inputs[int(packet.lane)], tb.clock, packet)
+    admitted = await tb.collect_admitted(3)
+    by_psn = {int(packet.psn): packet for packet in admitted}
+    assert set(by_psn) == {0xFFFFFE, 0xFFFFFF, 0}
+    assert [int(by_psn[psn].payloadBytes) for psn in (0xFFFFFE, 0xFFFFFF, 0)] == [256, 256, 1]
+    assert [int(by_psn[psn].dmaAddr) for psn in (0xFFFFFE, 0xFFFFFF, 0)] == [0x9000, 0x9100, 0x9200]
+    assert [int(by_psn[psn].messageBytes) for psn in (0xFFFFFE, 0xFFFFFF, 0)] == [513, 513, 513]
+    assert [int(by_psn[psn].messageLastPsn) for psn in (0xFFFFFE, 0xFFFFFF, 0)] == [0, 0, 0]
+    assert [int(by_psn[psn].payloadStart) for psn in (0xFFFFFE, 0xFFFFFF, 0)] == [74, 54, 54]
+    assert [int(by_psn[psn].messageComplete) for psn in (0xFFFFFE, 0xFFFFFF, 0)] == [0, 0, 1]
+    feedback = [await pipe_get(tb.feedback, tb.clock, RxFeedback) for _ in range(3)]
+    assert int(feedback[-1].ackPsn) == 0
+    progress = await tb.progress(0)
+    assert int(progress.ackPsn) == 0
+    assert int(progress.receiveBitmap) == 0
+    assert int(progress.oooCount) == 0
+    assert int(await tb.next_seq()) == 3
+    assert not int(await tb.fault())
+
+
+@cocotb.test(timeout_time=300, timeout_unit="us")
+async def test_mrc_invalid_segments_are_rejected(dut):
+    cases = (
+        ("payload", dict(payload_bytes=255, error_code=4)),
+        ("address", dict(remote_addr=0x2004, first=True, last=True, error_code=4)),
+        ("rkey", dict(rkey=0xDEADBEEF, error_code=5)),
+        ("message_length", dict(message_bytes=512, first=True, last=False, payload_bytes=257, error_code=4)),
+        ("message_count", dict(message_bytes=514, first=True, last=True, payload_bytes=256, error_code=4)),
+        ("message_too_short", dict(message_bytes=256, first=True, last=True, payload_bytes=1, error_code=4)),
+        ("opcode", dict(opcode=OP_MRC_WRITE_MIDDLE, first=True, last=False, error_code=4)),
+        ("only_as_first", dict(opcode=OP_MRC_WRITE_ONLY, error_code=4)),
+        ("only_as_continuation", dict(opcode=OP_MRC_WRITE_ONLY, first=True, last=False, message_bytes=1025, error_code=4)),
+    )
+    for name, override in cases:
+        tb = RqTB(dut)
+        await reset_dut(dut)
+        await tb.initialize([qp_config(7, 0xFFFFFE)])
+        fields = dict(
+            lane=0, psn=0xFFFFFE, opcode=OP_MRC_WRITE_FIRST, payload_bytes=256,
+            remote_addr=0x2000, rkey=RKEY, message_bytes=513,
+            error_code=4,
+        )
+        fields.update(override)
+        expected_error = fields.pop("error_code")
+        if "first" in override or "last" in override:
+            fields["first"] = override.get("first", True)
+            fields["last"] = override.get("last", True)
+        bad = parsed(**fields)
+        await pipe_put(tb.inputs[0], tb.clock, bad)
+        dut._log.info("MRC invalid case %s sent", name)
+        error = await pipe_get(tb.error, tb.clock, RxError)
+        release = await pipe_get(tb.releases[0], tb.clock, RxBufferRelease)
+        assert int(error.code) == expected_error, name
+        assert int(release.tag.pack()) == int(bad.payloadTag.pack()), name
+        assert int(await tb.fault()) == 1, name
+        assert int(await tb.next_seq()) == 0, name
+        progress = await tb.progress(0)
+        assert int(progress.ackPsn) == 0xFFFFFD, name
+        await assert_pipe_empty(tb.feedback, tb.clock)
+        for output in tb.admitted:
+            await assert_pipe_empty(output, tb.clock)
+        dut._log.info("MRC invalid case rejected: %s", name)
+
+
+@cocotb.test()
+async def test_mrc_packet_does_not_loosen_legacy_validation(dut):
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    await tb.initialize([qp_config(7, 10), qp_config(8, 10)])
+    # QP8 MRC uses the full limit, then QP7 legacy receives 256 bytes. A QP-wide
+    # or latched MRC mode would incorrectly admit the oversized legacy FIRST.
+    mrc = parsed(3, 10, OP_MRC_WRITE_FIRST, 256, qpn=8,
+                 remote_addr=0x2000, rkey=RKEY, message_bytes=513)
+    legacy_bad = parsed(1, 10, OP_WRITE_FIRST, 256,
+                        remote_addr=0x2000, rkey=RKEY, message_bytes=513)
+    await pipe_put(tb.inputs[3], tb.clock, mrc)
+    mrc_admitted = await tb.collect_admitted(1)
+    assert int(mrc_admitted[0].qpn) == 8
+    assert int(mrc_admitted[0].payloadBytes) == 256
+    await pipe_get(tb.feedback, tb.clock, RxFeedback)
+    await pipe_put(tb.inputs[1], tb.clock, legacy_bad)
+    error = await pipe_get(tb.error, tb.clock, RxError)
+    release = await pipe_get(tb.releases[1], tb.clock, RxBufferRelease)
+    assert int(error.code) == 4
+    assert int(release.tag.pack()) == int(legacy_bad.payloadTag.pack())
+    assert int(await tb.fault()) == 1
+    # An earlier valid MRC packet on another QP may already have committed;
+    # fail-stop must prevent any later packet from entering that pipeline.
+    assert int(await tb.next_seq()) == 1
+    progress = await tb.progress(1)
+    assert int(progress.ackPsn) == 10
+
+
+@cocotb.test()
+async def test_mrc_mixed_legacy_continuation_is_rejected(dut):
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    await tb.initialize([qp_config(7, 10)])
+    first = parsed(0, 10, OP_MRC_WRITE_FIRST, 256,
+                   remote_addr=0x2000, rkey=RKEY, message_bytes=513)
+    legacy_middle = parsed(1, 11, OP_WRITE_MIDDLE, 256)
+    await pipe_put(tb.inputs[0], tb.clock, first)
+    await pipe_put(tb.inputs[1], tb.clock, legacy_middle)
+    # FIRST is admitted, but the legacy opcode cannot borrow MRC's 256-byte
+    # continuation capacity and therefore fails before its bitmap commit.
+    first_admitted = await tb.collect_admitted(1)
+    assert int(first_admitted[0].psn) == 10
+    error = await pipe_get(tb.error, tb.clock, RxError)
+    release = await pipe_get(tb.releases[1], tb.clock, RxBufferRelease)
+    assert int(error.code) == 4
+    assert int(release.tag.pack()) == int(legacy_middle.payloadTag.pack())
+    assert int(await tb.fault()) == 1
+    assert int(await tb.next_seq()) == 1
+    progress = await tb.progress(0)
+    assert int(progress.ackPsn) == 10
+
+
+@cocotb.test()
+async def test_mrc_zero_length_count_is_guarded(dut):
+    # Zero-length requests are dropped on TX and never reach M5. A synthetic
+    # MRC ONLY here establishes a deliberately impossible context, which M6
+    # must handle without underflow/divide-by-zero (no admit/no hang).
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    await tb.initialize([qp_config(7, 100)])
+    packet = parsed(0, 100, OP_MRC_WRITE_ONLY, 1,
+                    remote_addr=0x2000, rkey=RKEY, message_bytes=0)
+    await pipe_put(tb.inputs[0], tb.clock, packet)
+    for _ in range(80):
+        await RisingEdge(tb.clock)
+    assert int(await tb.next_seq()) == 0
+    assert int(await tb.fault()) == 0
+    for output in tb.admitted:
+        await assert_pipe_empty(output, tb.clock)
+    await assert_pipe_empty(tb.feedback, tb.clock)
+
+
+@cocotb.test(timeout_time=300, timeout_unit="us")
+async def test_mrc_all_pmtu_count_boundaries(dut):
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    for pmtu in range(5):
+        full = 256 << pmtu
+        for length in (1, full, full + 1, 2 * full):
+            dut.RST_N.value = 0
+            for _ in range(8):
+                await RisingEdge(tb.clock)
+            dut.RST_N.value = 1
+            for _ in range(8):
+                await RisingEdge(tb.clock)
+            await tb.initialize([qp_config(7, 100, pmtu)])
+            count = 1 + (length - 1) // full
+            packet = parsed(0, 100, OP_MRC_WRITE_ONLY if count == 1 else OP_MRC_WRITE_FIRST,
+                            min(full, length), remote_addr=0x2000,
+                            rkey=RKEY, message_bytes=length, generation=pmtu)
+            await pipe_put(tb.inputs[0], tb.clock, packet)
+            admitted = (await tb.collect_admitted(1))[0]
+            assert int(admitted.messageLastPsn) == 100 + count - 1
+            assert int(admitted.messageComplete) == (count == 1)
+            await pipe_get(tb.feedback, tb.clock, RxFeedback)
+            assert not int(await tb.fault())
+
+
 @cocotb.test(skip=os.getenv("RX_MVP_SUITE") != "long")
 async def test_long_fixed_seed_reorder_and_lane_mix(dut):
     seed = 0x52444D41
@@ -696,3 +889,118 @@ async def test_cycle_budget_and_reset_during_first_division(dut):
     assert int(packet.globalSeq) == 0
     assert int(packet.psn) == 400
     assert not int(await tb.fault())
+
+
+@cocotb.test(timeout_time=300, timeout_unit="us")
+async def test_small_only_fastpath_range_checks_and_fallback(dut):
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    # Every case starts from the exact state required by the optimized path.
+    cases = []
+    for size in (1, 4, 31, 32, 228, 256, 511, 512):
+        cases.extend(((size, 0x1000, 0x8000, size, True),
+                      (size, 0x1000, (1 << 64) - size, size, True),
+                      (size, 0x1001 if size == 1 else 0x1000,
+                       (1 << 64) - size + (0 if size == 1 else 1), size, False),
+                      (size, 0x1000, 0x8000, size - 1, False)))
+    for size, address, physical, region, allowed in cases:
+        dut.RST_N.value = 0
+        for _ in range(4):
+            await RisingEdge(tb.clock)
+        dut.RST_N.value = 1
+        for _ in range(4):
+            await RisingEdge(tb.clock)
+        cfg = RxQpConfig(valid=1, qpn=7, initialPsn=0xFFFFFF, pmtu=4,
+                         rkey=RKEY, virtualBase=0x1000, physicalBase=physical,
+                         regionBytes=region, remoteWrite=1)
+        await tb.initialize([cfg])
+        packet = parsed(0, 0xFFFFFF, OP_WRITE_ONLY, size,
+                        remote_addr=address, rkey=RKEY, message_bytes=size)
+        await pipe_put(tb.inputs[0], tb.clock, packet)
+        if allowed:
+            result = (await tb.collect_admitted(1))[0]
+            assert int(result.dmaAddr) == physical
+            assert int(result.payloadBytes) == size and int(result.messageComplete)
+            assert int(result.ackPsnAfterMerge) == 0xFFFFFF and int(result.globalSeq) == 0
+            await pipe_get(tb.feedback, tb.clock, RxFeedback)
+            assert int(await tb.next_seq()) == 1 and not int(await tb.fault())
+        else:
+            error = await pipe_get(tb.error, tb.clock, RxError)
+            assert int(error.code) == 5
+            release = await pipe_get(tb.releases[0], tb.clock, RxBufferRelease)
+            assert int(release.tag.pack()) == int(packet.payloadTag.pack())
+            assert int(await tb.next_seq()) == 0 and int(await tb.fault())
+    dut._log.info("M6_SMALL_FASTPATH_BOUNDARY_CASES=%d", len(cases))
+
+
+@cocotb.test(timeout_time=200, timeout_unit="us")
+async def test_independent_qp_pipeline_saturation_and_backpressure(dut):
+    from cocotb.triggers import FallingEdge, ReadOnly
+    tb = RqTB(dut)
+    await reset_dut(dut)
+    await tb.initialize([qp_config(7 + i, 100, pmtu=4) for i in range(4)])
+    enqueued = [0] * 4
+    received = [0] * 4
+    sequences = set()
+    feedback_count = 0
+    commits = []
+    total = 64
+    for cycle in range(12000):
+        await FallingEdge(tb.clock)
+        ins, outs = [], []
+        for lane in range(4):
+            ip = f"lane{lane}PacketIn"
+            op = f"lane{lane}AdmittedOut"
+            put = enqueued[lane] < total and int(getattr(dut, f"RDY_{ip}_enq").value)
+            getattr(dut, f"EN_{ip}_enq").value = int(put)
+            if put:
+                size = 64 if enqueued[lane] % 2 == 0 else 512
+                packet = parsed(lane, 100 + enqueued[lane], OP_WRITE_ONLY, size,
+                                qpn=7 + lane, remote_addr=0x2000 + enqueued[lane] * 512,
+                                rkey=RKEY, message_bytes=size)
+                getattr(dut, f"{ip}_enq_value").value = packet.pack()
+            ins.append(put)
+            take = cycle >= 500 and int(getattr(dut, f"RDY_{op}_deq").value)
+            getattr(dut, f"EN_{op}_deq").value = int(take)
+            outs.append(RxAdmittedPacket.unpack(int(getattr(dut, f"{op}_first").value)) if take else None)
+        take_feedback = cycle >= 500 and int(dut.RDY_feedbackOut_deq.value)
+        dut.EN_feedbackOut_deq.value = int(take_feedback)
+        feedback = RxFeedback.unpack(int(dut.feedbackOut_first.value)) if take_feedback else None
+        await RisingEdge(tb.clock)
+        await ReadOnly()
+        assert not int(dut.faulted.value)
+        assert not int(dut.errorOut_notEmpty.value)
+        if cycle == 499:
+            assert sum(enqueued) < total * 4, "saturated queues failed to apply backpressure"
+        for lane in range(4):
+            enqueued[lane] += int(ins[lane])
+            packet = outs[lane]
+            if packet is not None:
+                serial = received[lane]
+                size = 64 if serial % 2 == 0 else 512
+                assert (int(packet.qpn), int(packet.psn), int(packet.dmaAddr)) == (7 + lane, 100 + serial, 0x9000 + serial * 512)
+                assert int(packet.payloadBytes) == size and int(packet.messageBytes) == size
+                assert int(packet.first) and int(packet.last) and int(packet.messageComplete)
+                assert int(packet.globalSeq) not in sequences
+                sequences.add(int(packet.globalSeq))
+                received[lane] += 1
+                if sum(received) > 48:
+                    commits.append(cycle)
+        if feedback is not None:
+            assert int(feedback.sackBitmap) == 0 and int(feedback.oooCount) == 0
+            assert int(feedback.ackPsn) == int(feedback.triggerPsn)
+            feedback_count += 1
+        if sum(received) == total * 4 and feedback_count == total * 4:
+            assert sequences == set(range(total * 4))
+            assert int(dut.nextGlobalSeq.value) == total * 4
+            break
+    else:
+        assert False, (enqueued, received, feedback_count)
+    await FallingEdge(tb.clock)
+    for lane in range(4):
+        getattr(dut, f"EN_lane{lane}PacketIn_enq").value = 0
+        getattr(dut, f"EN_lane{lane}AdmittedOut_deq").value = 0
+    dut.EN_feedbackOut_deq.value = 0
+    average = (commits[-1] - commits[0]) / (len(commits) - 1)
+    dut._log.info("M6_PIPELINED_ADMIT_AVERAGE_II=%.4f", average)
+    assert average <= 4.0, average

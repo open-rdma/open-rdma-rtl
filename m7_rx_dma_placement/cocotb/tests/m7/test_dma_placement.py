@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 
 import cocotb
-from cocotb.triggers import RisingEdge, with_timeout
+from cocotb.triggers import FallingEdge, RisingEdge, Timer, with_timeout
 
 from openrdma_flow_tb.cocotb_bsv import ActionMethod, PipeIn, PipeOut, ValueMethod
 from openrdma_flow_tb.rx.bfm.common import assert_pipe_empty, pipe_get, pipe_put, reset_dut
@@ -653,3 +653,669 @@ async def test_streaming_read_pipeline_initiation_interval(dut):
         assert request_ii <= 2.5, request_ii
         assert output_ii <= 2.5, output_ii
     await _complete_packet(tb, lane, packet, 0x7711)
+
+
+async def _wait_cycles(tb, count=16):
+    for _ in range(count):
+        await RisingEdge(tb.clock)
+
+
+def _overlap_data(lane, seq, size=65):
+    start = 64 + (seq * 7 + 3) % 32
+    payload = bytes((i * 17 + seq * 29 + 11) & 255 for i in range(size))
+    packet = admitted_packet(lane, seq, 0x800 + seq, start, size,
+                             message_complete=seq & 1)
+    return packet, bytes((i + seq) & 255 for i in range(start)) + payload, payload
+
+
+async def _stream_overlap(tb, lane, seq, epoch, size=65):
+    packet, frame, payload = _overlap_data(lane, seq, size)
+    await pipe_put(tb.admitted[lane], tb.clock, packet)
+    request = await with_timeout(tb.service_packet(lane, frame, payload), 10, "us")
+    assert int(request.globalSeq) == seq
+    assert int(request.epoch) == epoch
+    assert int(request.addr) == int(packet.dmaAddr)
+    return packet
+
+
+async def _send_success(tb, lane, packet, epoch):
+    await pipe_put(tb.completions[lane], tb.clock,
+                   RxDmaCompletion(globalSeq=packet.globalSeq, epoch=epoch,
+                                   lane=lane, success=1))
+
+
+def _check_retire_packet(retired, packet):
+    for field in ("globalSeq", "qp", "qpn", "psn", "ackValid", "ackPsnAfterMerge",
+                  "messageComplete", "messageLastPsn", "messageBytes"):
+        assert int(getattr(retired, field)) == int(getattr(packet, field)), field
+    assert int(retired.success) == 1
+
+
+async def _get_release(tb, lane, packet):
+    release = await pipe_get(tb.releases[lane], tb.clock, RxBufferRelease)
+    assert release.tag.pack() == packet.payloadTag.pack()
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_sixteen_packets_stream_before_completion_and_seventeenth_is_bounded(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    epoch, lane = 0x8312, 1
+    await tb.initialize(epoch)
+    cases = [_overlap_data(lane, i, 33 + 32 * i) for i in range(16)]
+    cases.append(_overlap_data(lane, 16, 4084))
+    for packet, frame, payload in cases[:16]:
+        await pipe_put(tb.admitted[lane], tb.clock, packet)
+        request = await with_timeout(tb.service_packet(lane, frame, payload), 10, "us")
+        assert int(request.globalSeq) == int(packet.globalSeq)
+        assert int(request.epoch) == epoch
+    await pipe_put(tb.admitted[lane], tb.clock, cases[16][0])
+    for pipe in (tb.requests[lane], tb.read_requests[lane], tb.releases[lane], tb.retire):
+        await assert_pipe_empty(pipe, tb.clock, cycles=24)
+    assert int(dut.RDY_configureEpoch.value) == 0
+    await _send_success(tb, lane, cases[0][0], epoch)
+    _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), cases[0][0])
+    await _get_release(tb, lane, cases[0][0])
+    packet, frame, payload = cases[16]
+    await with_timeout(tb.service_packet(lane, frame, payload), 10, "us")
+    for packet, _, _ in cases[1:]:
+        await _complete_packet(tb, lane, packet, epoch)
+    await _wait_cycles(tb)
+    assert int(dut.RDY_configureEpoch.value) == 1
+    await tb.initialize(epoch + 1)
+    dut._log.info("M7_PACKETS_STREAMED_BEFORE_FIRST_COMPLETION=16")
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_old_owner_releases_while_younger_payload_pipeline_is_stalled(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    epoch, lane = 0x8321, 0
+    await tb.initialize(epoch)
+    first = await _stream_overlap(tb, lane, 0, epoch)
+    packet, frame, payload = _overlap_data(lane, 1, 4084)
+    third, third_frame, third_payload = _overlap_data(lane, 2, 41)
+    await pipe_put(tb.admitted[lane], tb.clock, packet)
+    await pipe_put(tb.admitted[lane], tb.clock, third)
+    await pipe_get(tb.requests[lane], tb.clock, RxDmaWriteRequest)
+    served = []
+
+    async def serve():
+        for offset in range(0, len(payload), 32):
+            await _respond_to_read(tb, lane, packet, frame, offset)
+            served.append(offset)
+
+    memory = cocotb.start_soon(serve())
+    await _wait_cycles(tb, 160)
+    assert 5 < len(served) <= 32
+    stable = await tb.payloads[lane].first()
+    _check_payload_beat(RxDmaPayloadBeat.unpack(stable), packet, epoch, payload, 0)
+    await _send_success(tb, lane, first, epoch)
+    _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), first)
+    await _get_release(tb, lane, first)
+    # Completion/release of the old owner must not clear active/read state.
+    await _wait_cycles(tb, 32)
+    assert await tb.payloads[lane].first() == stable
+    assert not await tb.requests[lane].not_empty()
+    assert not await tb.releases[lane].not_empty()
+    assert int(await tb.fault()) == 0
+    for offset in range(0, len(payload), 32):
+        beat = await pipe_get(tb.payloads[lane], tb.clock, RxDmaPayloadBeat)
+        _check_payload_beat(beat, packet, epoch, payload, offset)
+        await _wait_cycles(tb, (offset // 32) % 4)
+    await with_timeout(memory, 10, "us")
+    assert served == list(range(0, len(payload), 32))
+    await with_timeout(tb.service_packet(lane, third_frame, third_payload), 10, "us")
+    await _complete_packet(tb, lane, packet, epoch)
+    await _complete_packet(tb, lane, third, epoch)
+
+
+@cocotb.test(timeout_time=200, timeout_unit="us")
+async def test_overlap_stalled_release_and_completed_queues_resume_exactly_once(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    for case_index, case in enumerate(("release", "completed")):
+        epoch, lane = 0x8400 + case_index, 2
+        await _reset_case(tb, epoch)
+        base = 0 if case == "release" else 1
+        packets = []
+        for seq in range(base, base + 4):
+            packet = await _stream_overlap(tb, lane, seq, epoch, 37 + seq)
+            packets.append(packet)
+            await _send_success(tb, lane, packet, epoch)
+            await _wait_cycles(tb)
+            if case == "completed":
+                await _get_release(tb, lane, packet)
+        blocked = await _stream_overlap(tb, lane, base + 4, epoch)
+        packets.append(blocked)
+        await _send_success(tb, lane, blocked, epoch)
+        await _wait_cycles(tb, 32)
+        # finishPacket is now stalled on releaseQ or completedQ, not the
+        # payload owner. The next packet must still finish its payload.
+        youngers = []
+        for index in range(15):
+            younger = await _stream_overlap(tb, lane, base + 5 + index, epoch, 129)
+            youngers.append(younger)
+            packets.append(younger)
+        final, frame, payload = _overlap_data(lane, base + 20, 17)
+        await pipe_put(tb.admitted[lane], tb.clock, final)
+        await assert_pipe_empty(tb.requests[lane], tb.clock, cycles=32)
+        # Internal retire backpressure must not feed the upstream ready path.
+        assert await tb.completions[lane].not_full()
+        assert int(dut.RDY_configureEpoch.value) == 0
+        assert int(await tb.fault()) == 0
+        if case == "release":
+            held = await tb.releases[lane].first()
+            await _wait_cycles(tb, 24)
+            assert await tb.releases[lane].first() == held
+            await _get_release(tb, lane, packets[0])
+            await _wait_cycles(tb, 16)
+            for packet in packets[1:5]:
+                await _get_release(tb, lane, packet)
+            expected = packets[:5]
+        else:
+            assert not await tb.releases[lane].not_empty()
+            assert int(await tb.head()) == 0
+            assert not await tb.retire.not_empty()
+            gap = await _stream_overlap(tb, 0, 0, epoch, 33)
+            await _send_success(tb, 0, gap, epoch)
+            await _get_release(tb, 0, gap)
+            expected = [gap] + packets[:5]
+            await _get_release(tb, lane, blocked)
+        # Freeing exactly one blocked owner permits the last admitted packet.
+        await with_timeout(tb.service_packet(lane, frame, payload), 10, "us")
+        for packet in expected:
+            _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), packet)
+        for younger in youngers:
+            await _complete_packet(tb, lane, younger, epoch)
+        await _complete_packet(tb, lane, final, epoch)
+        for pipe in (tb.releases[lane], tb.retire, tb.errors[lane], tb.requests[lane]):
+            await assert_pipe_empty(pipe, tb.clock, cycles=16)
+
+
+@cocotb.test(timeout_time=200, timeout_unit="us")
+async def test_overlap_completion_faults_use_old_owner_and_pin_inflight_reads(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    lane = 3
+    cases = ["seq0", "seq16", "seq32", "seq48", "epoch", "lane", "failed", "reordered"]
+    for case_index, case in enumerate(cases):
+        epoch = 0x8500 + case_index
+        await _reset_case(tb, epoch)
+        oldest = await _stream_overlap(tb, lane, 0, epoch)
+        younger, _, _ = _overlap_data(lane, 1, 97)
+        await pipe_put(tb.admitted[lane], tb.clock, younger)
+        await pipe_get(tb.requests[lane], tb.clock, RxDmaWriteRequest)
+        read = await pipe_get(tb.read_requests[lane], tb.clock, RxPayloadReadRequest)
+        assert read.tag.pack() == younger.payloadTag.pack()
+        fields = dict(globalSeq=0, epoch=epoch, lane=lane, success=1)
+        if case.startswith("seq"):
+            # globalSeq 1 is the legitimate younger owner. Keep it only in
+            # the directed younger-first success test, not as a malformed case.
+            fields["globalSeq"] = 1 << int(case[3:])
+            if case == "seq0":
+                fields["globalSeq"] = 2
+        elif case == "reordered":
+            fields["globalSeq"] = 2
+        elif case == "epoch":
+            fields["epoch"] ^= 0x8000
+        elif case == "lane":
+            fields["lane"] = 0
+        else:
+            fields["success"] = 0
+        await pipe_put(tb.completions[lane], tb.clock, RxDmaCompletion(**fields))
+        await _check_fail_stop(tb, lane, oldest, 8 if case == "failed" else RX_DMA_BAD_COMPLETION)
+        # The younger slot is deliberately not released with outstanding reads.
+        await assert_pipe_empty(tb.read_requests[lane], tb.clock)
+        await assert_pipe_empty(tb.releases[lane], tb.clock)
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_overlap_bad_reads_and_duplicate_completions_are_single_release(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    lane = 1
+    for case_index, case in enumerate(("invalid", "old_tag", "word", "waiting_read", "duplicate", "idle_completion")):
+        epoch = 0x8600 + case_index
+        await _reset_case(tb, epoch)
+        if case == "idle_completion":
+            await pipe_put(tb.completions[lane], tb.clock,
+                           RxDmaCompletion(globalSeq=0, epoch=epoch, lane=lane, success=1))
+            await _check_fail_stop(tb, lane, None, RX_DMA_BAD_COMPLETION)
+            continue
+        oldest = await _stream_overlap(tb, lane, 0, epoch)
+        packet, frame, payload = _overlap_data(lane, 1, 65)
+        await pipe_put(tb.admitted[lane], tb.clock, packet)
+        if case == "waiting_read":
+            await tb.service_packet(lane, frame, payload)
+            await _wait_cycles(tb)
+            read = RxPayloadReadRequest(tag=oldest.payloadTag,
+                                        wordIndex=int(oldest.payloadStart) // 32)
+            await pipe_put(tb.read_responses[lane], tb.clock, _payload_response(read, frame))
+            await _check_fail_stop(tb, lane, oldest, RX_DMA_BAD_PAYLOAD)
+        elif case == "duplicate":
+            await tb.service_packet(lane, frame, payload)
+            await _send_success(tb, lane, oldest, epoch)
+            _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), oldest)
+            await _get_release(tb, lane, oldest)
+            await _send_success(tb, lane, oldest, epoch)
+            error = await pipe_get(tb.errors[lane], tb.clock, RxError)
+            assert int(error.code) == RX_DMA_BAD_COMPLETION
+            assert int(error.psn) == int(packet.psn)
+            await _get_release(tb, lane, packet)
+            assert int(await tb.head()) == 1
+            assert int(await tb.fault()) == 1
+            await assert_pipe_empty(tb.releases[lane], tb.clock, cycles=32)
+            await assert_pipe_empty(tb.retire, tb.clock, cycles=32)
+        else:
+            await pipe_get(tb.requests[lane], tb.clock, RxDmaWriteRequest)
+            overrides = {"valid": 0} if case == "invalid" else (
+                {"tag": oldest.payloadTag} if case == "old_tag" else
+                {"wordIndex": int(packet.payloadStart) // 32 + 1})
+            await _respond_to_read(tb, lane, packet, frame, 0, **overrides)
+            await _check_fail_stop(tb, lane, packet, RX_DMA_BAD_PAYLOAD)
+            await assert_pipe_empty(tb.read_requests[lane], tb.clock)
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_reset_discards_both_overlap_owners_and_stale_completion_epoch(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    lane = 0
+    for case_index, case in enumerate(("two_waiting", "outstanding_read", "blocked_release")):
+        epoch = 0x8700 + case_index * 2
+        await _reset_case(tb, epoch)
+        if case == "blocked_release":
+            packets = []
+            for seq in range(4):
+                packet = await _stream_overlap(tb, lane, seq, epoch, 33)
+                packets.append(packet)
+                await _send_success(tb, lane, packet, epoch)
+                await _wait_cycles(tb)
+            packet = await _stream_overlap(tb, lane, 4, epoch, 33)
+            await _send_success(tb, lane, packet, epoch)
+            await _wait_cycles(tb)
+            for packet in packets:
+                await _get_release(tb, lane, packet)
+            for packet in packets:
+                _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), packet)
+            await _wait_cycles(tb, 4)
+            assert int(await tb.fault()) == 0
+            # Prove the input queue still backpressures once its one entry is
+            # occupied; reset below must discard this queued completion.
+            await pipe_put(tb.completions[lane], tb.clock,
+                           RxDmaCompletion(globalSeq=1, epoch=epoch, lane=lane, success=1))
+            assert not await tb.completions[lane].not_full()
+            assert int(await tb.fault()) == 0
+        else:
+            await _stream_overlap(tb, lane, 0, epoch)
+            if case == "two_waiting":
+                await _stream_overlap(tb, lane, 1, epoch)
+            else:
+                packet, _, _ = _overlap_data(lane, 1)
+                await pipe_put(tb.admitted[lane], tb.clock, packet)
+                await pipe_get(tb.requests[lane], tb.clock, RxDmaWriteRequest)
+                await pipe_get(tb.read_requests[lane], tb.clock, RxPayloadReadRequest)
+        await _reset_case(tb, epoch + 1)
+        assert int(await tb.head()) == 0
+        assert int(await tb.fault()) == 0
+        assert await tb.completions[lane].not_full()
+        for pipe in (tb.requests[lane], tb.payloads[lane], tb.read_requests[lane],
+                     tb.releases[lane], tb.errors[lane], tb.retire):
+            await assert_pipe_empty(pipe, tb.clock, cycles=8)
+        await _stream_overlap(tb, lane, 0, epoch + 1)
+        await _stream_overlap(tb, lane, 1, epoch + 1)
+        # Identity is reused after reset, so only the epoch distinguishes this.
+        await pipe_put(tb.completions[lane], tb.clock,
+                       RxDmaCompletion(globalSeq=0, epoch=epoch, lane=lane, success=1))
+        packet, _, _ = _overlap_data(lane, 0)
+        await _check_fail_stop(tb, lane, packet, RX_DMA_BAD_COMPLETION)
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_bad_completion_fault_is_not_blocked_by_full_completed_queue(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    epoch, lane = 0x8801, 2
+    await tb.initialize(epoch)
+    # Missing global sequence zero blocks the merger, filling completedQ.
+    for seq in range(1, 5):
+        packet = await _stream_overlap(tb, lane, seq, epoch, 33)
+        await _send_success(tb, lane, packet, epoch)
+        await _get_release(tb, lane, packet)
+    oldest = await _stream_overlap(tb, lane, 5, epoch)
+    younger, _, _ = _overlap_data(lane, 6)
+    await pipe_put(tb.admitted[lane], tb.clock, younger)
+    await pipe_get(tb.requests[lane], tb.clock, RxDmaWriteRequest)
+    await pipe_get(tb.read_requests[lane], tb.clock, RxPayloadReadRequest)
+    await pipe_put(tb.completions[lane], tb.clock,
+                   RxDmaCompletion(globalSeq=5 ^ (1 << 48), epoch=epoch, lane=lane, success=1))
+    await _check_fail_stop(tb, lane, oldest, RX_DMA_BAD_COMPLETION)
+    await assert_pipe_empty(tb.read_requests[lane], tb.clock)
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_same_lane_younger_first_completion_waits_for_oldest(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    epoch, lane = 0x8611, 0
+    await tb.initialize(epoch)
+    first = await _stream_overlap(tb, lane, 0, epoch, 65)
+    second = await _stream_overlap(tb, lane, 1, epoch, 97)
+    await _wait_cycles(tb, 4)
+    # Both payloads are complete. The younger well-formed completion arrives
+    # first and must not be paired with the oldest descriptor.
+    await _send_success(tb, lane, second, epoch)
+    await _wait_cycles(tb, 64)
+    assert int(await tb.fault()) == 0
+    assert not await tb.retire.not_empty()
+    assert not await tb.releases[lane].not_empty()
+    await _send_success(tb, lane, first, epoch)
+    _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), first)
+    await _get_release(tb, lane, first)
+    _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), second)
+    await _get_release(tb, lane, second)
+    await _wait_cycles(tb)
+    assert int(await tb.fault()) == 0
+    assert int(dut.RDY_configureEpoch.value) == 1
+    dut._log.info("M7_SAME_LANE_YOUNGER_FIRST_COMPLETION=PASS")
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_foreign_completion_inside_lane_sequence_range_is_rejected(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    epoch, lane = 0x8612, 0
+    await tb.initialize(epoch)
+    oldest = await _stream_overlap(tb, lane, 0, epoch, 65)
+    # globalSeq 1 really belongs to another lane, while this lane owns 0 and 2.
+    # The old numerical window check incorrectly accepted this forged identity.
+    foreign = await _stream_overlap(tb, 1, 1, epoch, 33)
+    youngest = await _stream_overlap(tb, lane, 2, epoch, 97)
+    await _send_success(tb, 1, foreign, epoch)
+    await _get_release(tb, 1, foreign)
+    await pipe_put(tb.completions[lane], tb.clock,
+                   RxDmaCompletion(globalSeq=1, epoch=epoch, lane=lane, success=1))
+    await _check_fail_stop(tb, lane, oldest, RX_DMA_BAD_COMPLETION)
+    assert int(await tb.head()) == 0
+    assert not await tb.retire.not_empty()
+    await assert_pipe_empty(tb.releases[lane], tb.clock, cycles=16)
+    dut._log.info("M7_FOREIGN_COMPLETION_INSIDE_RANGE=REJECTED")
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_duplicate_deferred_completion_fails_stop(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    epoch, lane = 0x8613, 0
+    await tb.initialize(epoch)
+    oldest = await _stream_overlap(tb, lane, 0, epoch, 65)
+    younger = await _stream_overlap(tb, lane, 1, epoch, 97)
+    await _send_success(tb, lane, younger, epoch)
+    await _wait_cycles(tb, 64)
+    assert int(await tb.fault()) == 0
+    assert not await tb.retire.not_empty()
+    await _send_success(tb, lane, younger, epoch)
+    await _check_fail_stop(tb, lane, oldest, RX_DMA_BAD_COMPLETION)
+    assert int(await tb.head()) == 0
+    assert not await tb.retire.not_empty()
+    await assert_pipe_empty(tb.releases[lane], tb.clock, cycles=16)
+    dut._log.info("M7_DUPLICATE_DEFERRED_COMPLETION=FAIL_STOP")
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_three_same_lane_completions_b_c_before_a_retire_exactly_once(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    epoch, lane = 0x8614, 0
+    await tb.initialize(epoch)
+    packets = [await _stream_overlap(tb, lane, seq, epoch, 65 + seq * 32)
+               for seq in range(3)]
+    await _wait_cycles(tb, 64)
+    for packet in packets[1:]:
+        await with_timeout(_send_success(tb, lane, packet, epoch), 10, "us")
+        await _wait_cycles(tb, 64)
+        assert int(await tb.fault()) == 0
+        assert int(await tb.head()) == 0
+        for pipe in (tb.retire, tb.releases[lane], tb.errors[lane]):
+            assert not await pipe.not_empty()
+    # C must have been consumed, not left in the input FIFO blocking A.
+    assert await tb.completions[lane].not_full()
+    await with_timeout(_send_success(tb, lane, packets[0], epoch), 10, "us")
+    for packet in packets:
+        _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), packet)
+        await _get_release(tb, lane, packet)
+    await _wait_cycles(tb, 64)
+    assert int(await tb.head()) == 3
+    assert int(await tb.fault()) == 0
+    assert int(dut.RDY_configureEpoch.value) == 1
+    for pipe in (tb.retire, tb.releases[lane], tb.errors[lane]):
+        await assert_pipe_empty(pipe, tb.clock, cycles=64)
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_duplicate_younger_completion_at_oldest_retire_boundary_fails_stop(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    epoch, lane = 0x8615, 0
+    await tb.initialize(epoch)
+    preceding = []
+    # Four sequential owners fill releaseQ; drain retireOut, not releases.
+    for seq in range(4):
+        packet = await _stream_overlap(tb, lane, seq, epoch, 33)
+        preceding.append(packet)
+        await _send_success(tb, lane, packet, epoch)
+        _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), packet)
+    first = await _stream_overlap(tb, lane, 4, epoch, 65)
+    second = await _stream_overlap(tb, lane, 5, epoch, 97)
+    await _send_success(tb, lane, second, epoch)
+    await _wait_cycles(tb, 64)
+    assert int(await tb.fault()) == 0
+    assert int(await tb.head()) == 4
+    assert not await tb.retire.not_empty()
+    await _send_success(tb, lane, first, epoch)
+    await _wait_cycles(tb, 64)
+    assert int(await tb.head()) == 4
+    assert not await tb.retire.not_empty()
+    assert int(await tb.fault()) == 0
+    assert await tb.completions[lane].not_full()
+
+    # A is now pending behind full releaseQ, and the original B is deferred.
+    # Dequeue at edge N opens one slot. With the non-bypass release FIFO, A
+    # finishes at N+1; enqueue duplicate B on that same edge, with no wait.
+    await _get_release(tb, lane, preceding[0])
+    opened_at = cocotb.utils.get_sim_time(unit="ns")
+    await with_timeout(_send_success(tb, lane, second, epoch), 10, "us")
+    assert cocotb.utils.get_sim_time(unit="ns") - opened_at == 2, "duplicate missed A's finish edge"
+    # A refills releaseQ, so B cannot finish before the duplicate is checked.
+    await _wait_cycles(tb, 64)
+    _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), first)
+    assert int(await tb.head()) == 5
+    assert not await tb.retire.not_empty()
+    for packet in preceding[1:] + [first]:
+        await _get_release(tb, lane, packet)
+    error = await pipe_get(tb.errors[lane], tb.clock, RxError)
+    assert int(error.code) == RX_DMA_BAD_COMPLETION
+    assert int(error.qpn) == int(second.qpn)
+    assert int(error.psn) == int(second.psn)
+    await _get_release(tb, lane, second)
+    assert int(await tb.fault()) == 1
+    assert int(await tb.head()) == 5
+    for pipe in (tb.retire, tb.releases[lane], tb.errors[lane]):
+        await assert_pipe_empty(pipe, tb.clock, cycles=64)
+    # In particular, consuming the duplicate must not strand the original
+    # deferred B while silently accepting more work or retiring B twice.
+    for admitted in tb.admitted:
+        assert not await admitted.not_full()
+    assert int(await tb.fault()) == 1
+    assert int(await tb.head()) == 5
+
+
+@cocotb.test(timeout_time=200, timeout_unit="us")
+async def test_queued_early_completion_keeps_enqueue_time_readiness(dut):
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    lane = 0
+    for case_index, case in enumerate(("payload_not_accepted", "not_admitted")):
+        epoch = 0x8616 + case_index
+        await _reset_case(tb, epoch)
+        preceding = []
+        for seq in range(4):
+            packet = await _stream_overlap(tb, lane, seq, epoch, 33)
+            preceding.append(packet)
+            await _send_success(tb, lane, packet, epoch)
+            _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), packet)
+        older = await _stream_overlap(tb, lane, 4, epoch, 65)
+        await _send_success(tb, lane, older, epoch)
+        await _wait_cycles(tb, 64)
+        assert int(await tb.head()) == 4
+        assert not await tb.retire.not_empty()
+        assert int(await tb.fault()) == 0
+        younger, frame, payload = _overlap_data(lane, 5, 161)
+        if case == "payload_not_accepted":
+            await pipe_put(tb.admitted[lane], tb.clock, younger)
+            request = await pipe_get(tb.requests[lane], tb.clock, RxDmaWriteRequest)
+            assert int(request.globalSeq) == int(younger.globalSeq)
+            assert int(request.epoch) == epoch
+            for offset in range(0, len(payload), 32):
+                await _respond_to_read(tb, lane, younger, frame, offset)
+            await _wait_cycles(tb, 64)
+            # Four queued beats fill payloadQ, keeping EOP in the alignment
+            # pipeline. No younger beat has been accepted by the DMA endpoint.
+            assert await tb.payloads[lane].not_empty()
+            _check_payload_beat(RxDmaPayloadBeat.unpack(await tb.payloads[lane].first()),
+                                younger, epoch, payload, 0)
+            assert not await tb.read_requests[lane].not_empty()
+        else:
+            for pipe in (tb.requests[lane], tb.payloads[lane], tb.read_requests[lane]):
+                assert not await pipe.not_empty()
+
+        # The older result cannot finish while all four releases are held.
+        # The younger result is accepted NOW, before readiness/admission, not
+        # merely offered until the younger payload becomes eligible later.
+        assert await tb.completions[lane].not_full()
+        await with_timeout(_send_success(tb, lane, younger, epoch), 10, "us")
+        await _wait_cycles(tb, 64)
+        assert int(await tb.head()) == 4
+        assert int(await tb.fault()) == 0
+        if case == "not_admitted":
+            await pipe_put(tb.admitted[lane], tb.clock, younger)
+            request = await with_timeout(tb.service_packet(lane, frame, payload), 10, "us")
+            assert int(request.globalSeq) == int(younger.globalSeq)
+            assert int(request.epoch) == epoch
+        else:
+            for offset in range(0, len(payload), 32):
+                beat = await pipe_get(tb.payloads[lane], tb.clock, RxDmaPayloadBeat)
+                _check_payload_beat(beat, younger, epoch, payload, offset)
+        await _wait_cycles(tb, 64)
+        assert int(await tb.head()) == 4
+        assert not await tb.retire.not_empty()
+        assert int(await tb.fault()) == 0
+        await assert_pipe_empty(tb.payloads[lane], tb.clock, cycles=64)
+
+        # Only after the younger is fully streamed do we unblock the older.
+        for packet in preceding:
+            await _get_release(tb, lane, packet)
+        error = await pipe_get(tb.errors[lane], tb.clock, RxError)
+        assert int(error.code) == RX_DMA_BAD_COMPLETION
+        assert int(error.qpn) == int(younger.qpn)
+        await _wait_cycles(tb, 64)
+        assert int(await tb.fault()) == 1
+        # Validation may fault the pending oldest or let that valid owner
+        # finish first. Neither ordering may successfully retire the younger.
+        older_retired = await tb.retire.not_empty()
+        if older_retired:
+            _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), older)
+        # A valid older owner may finish locally but remain in the ordered
+        # retire pipeline when the younger fault freezes that pipeline.
+        younger_fault = int(error.psn) == int(younger.psn)
+        assert younger_fault or int(error.psn) == int(older.psn)
+        assert not older_retired or younger_fault
+        await _get_release(tb, lane, older)
+        if younger_fault:
+            await _get_release(tb, lane, younger)
+        assert int(await tb.head()) == 4 + int(older_retired)
+        for pipe in (tb.retire, tb.releases[lane], tb.errors[lane]):
+            await assert_pipe_empty(pipe, tb.clock, cycles=64)
+        for admitted in tb.admitted:
+            assert not await admitted.not_full()
+        assert int(await tb.fault()) == 1
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_queued_eop_handoff_preserves_output_order_and_completion_readiness(dut):
+    """A queued EOP frees streaming state, not the DMA-completion frontier."""
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    lane = 0
+    for early in (False, True):
+        epoch = 0x8710 + int(early)
+        await _reset_case(tb, epoch)
+        first, first_frame, first_payload = _overlap_data(lane, 0, 65)
+        second, second_frame, second_payload = _overlap_data(lane, 1, 33)
+        await pipe_put(tb.admitted[lane], tb.clock, first)
+        await pipe_put(tb.admitted[lane], tb.clock, second)
+        request = await pipe_get(tb.requests[lane], tb.clock, RxDmaWriteRequest)
+        assert int(request.globalSeq) == 0
+        for offset in range(0, len(first_payload), 32):
+            await _respond_to_read(tb, lane, first, first_frame, offset)
+        # No payload has been consumed. The three-beat first packet fits in
+        # payloadQ, so the next descriptor must not wait for its EOP dequeue.
+        request = await with_timeout(
+            pipe_get(tb.requests[lane], tb.clock, RxDmaWriteRequest), 1, "us")
+        assert int(request.globalSeq) == 1 and int(request.epoch) == epoch
+        await _wait_cycles(tb, 8)
+        _check_payload_beat(RxDmaPayloadBeat.unpack(await tb.payloads[lane].first()),
+                            first, epoch, first_payload, 0)
+        assert int(dut.RDY_configureEpoch.value) == 0
+        if early:
+            await _send_success(tb, lane, first, epoch)
+            await _check_fail_stop(tb, lane, first, RX_DMA_BAD_COMPLETION)
+            continue
+        for offset in range(0, len(second_payload), 32):
+            await _respond_to_read(tb, lane, second, second_frame, offset)
+        for offset in range(0, len(first_payload), 32):
+            beat = await pipe_get(tb.payloads[lane], tb.clock, RxDmaPayloadBeat)
+            _check_payload_beat(beat, first, epoch, first_payload, offset)
+        await _send_success(tb, lane, first, epoch)
+        _check_retire_packet(await pipe_get(tb.retire, tb.clock, RxDmaRetire), first)
+        await _get_release(tb, lane, first)
+        for offset in range(0, len(second_payload), 32):
+            beat = await pipe_get(tb.payloads[lane], tb.clock, RxDmaPayloadBeat)
+            _check_payload_beat(beat, second, epoch, second_payload, offset)
+        await _complete_packet(tb, lane, second, epoch)
+
+
+@cocotb.test(timeout_time=50, timeout_unit="us")
+async def test_completion_on_eop_handshake_edge_is_not_premature(dut):
+    """Both independent handshakes commit on the same edge, including first use."""
+    tb = DmaTB(dut)
+    await reset_dut(dut)
+    epoch, lane = 0x8720, 0
+    await tb.initialize(epoch)
+    for seq in range(3):
+        packet, frame, payload = _overlap_data(lane, seq, 1)
+        await pipe_put(tb.admitted[lane], tb.clock, packet)
+        request = await pipe_get(tb.requests[lane], tb.clock, RxDmaWriteRequest)
+        assert int(request.globalSeq) == seq
+        await _respond_to_read(tb, lane, packet, frame, 0)
+        while not await tb.payloads[lane].not_empty():
+            await RisingEdge(tb.clock)
+        await FallingEdge(tb.clock)
+        await Timer(1, unit="ps")
+        assert int(dut.RDY_lane0PayloadOut_deq.value) == 1
+        assert int(dut.RDY_lane0CompletionIn_enq.value) == 1
+        beat = RxDmaPayloadBeat.unpack(int(dut.lane0PayloadOut_first.value))
+        _check_payload_beat(beat, packet, epoch, payload, 0)
+        dut.lane0CompletionIn_enq_value.value = RxDmaCompletion(
+            globalSeq=seq, epoch=epoch, lane=lane, success=1).pack()
+        dut.EN_lane0PayloadOut_deq.value = 1
+        dut.EN_lane0CompletionIn_enq.value = 1
+        await RisingEdge(tb.clock)
+        await FallingEdge(tb.clock)
+        dut.EN_lane0PayloadOut_deq.value = 0
+        dut.EN_lane0CompletionIn_enq.value = 0
+        retired = await with_timeout(pipe_get(tb.retire, tb.clock, RxDmaRetire), 2, "us")
+        _check_retire_packet(retired, packet)
+        await _get_release(tb, lane, packet)
+        assert int(await tb.fault()) == 0

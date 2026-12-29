@@ -1,4 +1,5 @@
 package TxPacketCountPipeline;
+import Assert::*;
 import CommonTypes::*;
 import FIFOF::*;
 import Vector::*;
@@ -8,6 +9,7 @@ typedef struct {
     TxQpn qpn;
     Bit#(3) pmtu;
     TxLength len;
+    Bool mrcProfile;
 } QpCountReq deriving(Bits, Eq, FShow);
 
 typedef struct {
@@ -20,6 +22,7 @@ typedef struct {
     TxQpn qpn;
     Bit#(3) pmtu;
     Bool zeroLength;
+    Bool mrcProfile;
     Bit#(11) divisor;
     Bit#(24) dividend;
     Bit#(24) quotient;
@@ -45,17 +48,20 @@ module mkQpPacketCountPipeline(ServerP#(QpCountReq, QpCountResp));
     FIFOF#(QpCountResp) responses <- mkFIFOF;
     rule start;
         let req = requests.first;
-        Bit#(26) numerator = zeroExtend(req.len) + 15;
-        Bit#(11) divisor = 2045;
+        Bit#(26) numerator = req.mrcProfile ?
+            (req.len == 0 ? 0 : zeroExtend(req.len - 1)) :
+            (zeroExtend(req.len) + 15);
+        Bit#(11) divisor = req.mrcProfile ? 64 : 2045;
         case (req.pmtu)
-            0: divisor = 61;
-            1: divisor = 125;
-            2: divisor = 253;
-            3: divisor = 509;
-            4: divisor = 1021;
+            0: divisor = req.mrcProfile ? 64 : 61;
+            1: divisor = req.mrcProfile ? 128 : 125;
+            2: divisor = req.mrcProfile ? 256 : 253;
+            3: divisor = req.mrcProfile ? 512 : 509;
+            4: divisor = req.mrcProfile ? 1024 : 1021;
         endcase
         stages[0].enq(CountStage {
             qpn: req.qpn, pmtu: req.pmtu, zeroLength: req.len == 0,
+            mrcProfile: req.mrcProfile,
             divisor: divisor, dividend: truncate(numerator >> 2),
             quotient: 0, remainder: 0
         });
@@ -69,7 +75,7 @@ module mkQpPacketCountPipeline(ServerP#(QpCountReq, QpCountResp));
     end
     rule finish;
         let s = stages[24].first;
-        TxPsnCount count = s.zeroLength ? 0 : 1 + truncate(s.quotient);
+        TxPsnCount count = s.zeroLength ? 0 : 18'd1 + truncate(s.quotient);
         responses.enq(QpCountResp { qpn: s.qpn, pmtu: s.pmtu, count: count });
         stages[24].deq;
     endrule

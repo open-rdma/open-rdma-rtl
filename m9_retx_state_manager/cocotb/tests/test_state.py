@@ -4,7 +4,7 @@ from __future__ import annotations
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
-from openrdma_flow_tb.retx.bfm import call, call_config as call_cfg, recv, reset, send
+from openrdma_flow_tb.retx.bfm import call, call_config as call_cfg, recv, reset as reset_hw, send
 from openrdma_flow_tb.retx.layouts import pack_named, unpack_named
 
 W = {
@@ -70,6 +70,31 @@ def unpack(kind: str, packed: int) -> dict:
 
 
 
+
+
+async def reset(dut):
+    for task in getattr(dut, "_lifetime_tasks", []):
+        task.cancel()
+    await reset_hw(dut)
+
+    async def allocations():
+        while True:
+            while not int(dut.replayAllocateOut_notEmpty.value):
+                await RisingEdge(dut.CLK)
+            dut.EN_replayAllocateOut_deq.value = 1
+            await RisingEdge(dut.CLK)
+            dut.EN_replayAllocateOut_deq.value = 0
+            await RisingEdge(dut.CLK)
+
+    async def retirements():
+        while True:
+            handle = await recv(dut, "replayRetireOut", timeout_cycles=100000)
+            await send(dut, "replayRetiredIn", handle)
+
+    # Abstract payload owner for M9 unit tests; real store lifetime is tested
+    # independently in the E2E replay-store harness.
+    dut._lifetime_tasks = [cocotb.start_soon(allocations()),
+                           cocotb.start_soon(retirements())]
 
 
 @cocotb.test()
@@ -242,6 +267,7 @@ async def test_full_tables_multi_qp_and_psn_wrap(dut):
         assert grant["remoteAddr"] == e["addr"]
         assert grant["destQpn"] == 0x100 + qi
         assert grant["mrcMsn"] == 0x2000 + index
+        await send(dut, "retryDoneIn", grant["replayHandle"])
     released = set()
     for qi, qpn in enumerate(qpns):
         await send(dut, "feedbackIn", pack(
@@ -281,12 +307,12 @@ async def test_full_tables_multi_qp_and_psn_wrap(dut):
         recordHandle=e["handle"], expectedRequestId=0x103F))
     grant = unpack("admgrant", await recv(dut, "admissionGrantOut"))
     assert grant["ok"] == 0 and grant["status"] == 3, grant
-    # ACK does not reclaim slots in this MVP; the allocation counter must not wrap.
+    # Cumulative ACK permits physical reuse, but never reuse of an old identity.
     await send(dut, "wqeRegisterIn", pack(
-        "wqe", qpn=qpns[0], qpEpoch=1, psnBase=32, psnCount=1, packetCount=1))
-    for _ in range(64):
-        await RisingEdge(dut.CLK)
-        assert int(dut.wqeRegisterRespOut_notEmpty.value) == 0
+        "wqe", qpn=qpns[0], qpEpoch=1, psnBase=8, psnCount=1, packetCount=1))
+    raw = await recv(dut, "wqeRegisterRespOut")
+    assert raw >> 32 == 1
+    assert (raw & 0xFFFFFFFF) not in {entry["handle"] for entry in entries}
 
 
 @cocotb.test()
@@ -312,7 +338,7 @@ async def test_snapshot_remains_coherent_during_ack(dut):
         grant = unpack("grant", await recv(dut, "packetGrantOut"))
         assert grant["ok"] == 1
         await send(dut, "sentEventIn", pack(
-            "sent", qpn=0x55, qpEpoch=7, psn=100 + packet,
+            "sent", qpn=0x55, qpEpoch=7, psn=100 + packet, packetIndex=packet,
             recordHandle=handle, replayHandle=grant["replayHandle"]))
     await send(dut, "snapshotReqIn", pack("snapreq", qpn=0x55, qpEpoch=7))
     header = unpack("snaphdr", await recv(dut, "snapshotHdrOut"))

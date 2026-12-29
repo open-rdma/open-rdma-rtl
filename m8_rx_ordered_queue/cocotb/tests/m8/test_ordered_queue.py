@@ -158,6 +158,11 @@ async def test_per_qp_fifo_order_and_cross_qp_round_robin(dut):
     ]
     for flag in flags:
         await pipe_put(tb.flags, tb.clock, flag)
+    # Round-robin is defined among eligible queue heads, not unadmitted
+    # ingress tokens. Hold the first selected request until all flags settle.
+    for _ in range(32):
+        await RisingEdge(tb.clock)
+    assert int(await tb.fault()) == 0
 
     requests = []
     credits = []

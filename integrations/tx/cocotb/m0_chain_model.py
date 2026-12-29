@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 
+from openrdma_flow_tb.tx.model.m2 import packet_lengths
+
 from openrdma_flow_tb.cocotb_bsv import Struct
 from openrdma_flow_tb.common import (
     Bit1,
@@ -103,8 +105,9 @@ class TxDmaReadRequest(Struct):
         debugSeq=Bit4,
         pmtu=Bit3,
         startPsn=Bit24,
-        psnCount=Bit17,
+        psnCount=Bit18,
         messageLength=Bit25,
+        mrcProfile=Bit1,
         dmaSeq=Bit16,
         physicalAddr=Bit64,
         remoteAddr=Bit64,
@@ -166,6 +169,7 @@ class M0RefModel:
         self.ptes: dict[int, PteEntry] = {}
         self.next_psn: dict[int, int] = {}
         self.next_request_id = 0
+        self.mrc_profile = False
 
     def configure_slot(self, index: int, entry: PayloadSlot) -> None:
         assert 0 <= index < 16
@@ -224,7 +228,8 @@ class M0RefModel:
         pmtu = _value(qp, "pmtu")
         assert pmtu in PMTU_BYTES
 
-        psn_count = packet_count(length, pmtu)
+        psn_count = (len(packet_lengths(length, pmtu, 1)) if self.mrc_profile
+                     else packet_count(length, pmtu))
         start_psn = self.next_psn[qpn]
         self.next_psn[qpn] = (start_psn + psn_count) & 0xFFFFFF
         request_id = self.next_request_id
@@ -269,6 +274,7 @@ class M0RefModel:
                         startPsn=start_psn,
                         psnCount=psn_count,
                         messageLength=length,
+                        mrcProfile=int(self.mrc_profile),
                         dmaSeq=len(outputs),
                         physicalAddr=physical_addr,
                         remoteAddr=remote_base + completed,

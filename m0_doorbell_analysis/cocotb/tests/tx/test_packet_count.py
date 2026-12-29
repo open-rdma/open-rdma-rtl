@@ -30,9 +30,12 @@ async def packet_count_boundaries_random_and_stalled_output(dut):
         lengths.update(rng.randrange(1 << 25) for _ in range(256))
         for length in sorted(lengths):
             qpn = rng.randrange(4)
-            count = 0 if length == 0 else (1 + (length + 15) // divisor) & 0x1FFFF
-            vectors.append(((qpn << 28) | (pmtu << 25) | length,
-                            (qpn << 20) | (pmtu << 17) | count))
+            count = 0 if length == 0 else (1 + (length + 15) // divisor) & 0x3FFFF
+            # QpCountReq is {TxQpn qpn; Bit#(3) pmtu; TxLength len;
+            # Bool mrcProfile}: flag[0], len[25:1], pmtu[28:26], qpn[52:29].
+            packed = ((qpn << 29) | (pmtu << 26) | (length << 1))
+            vectors.append((packed,
+                            (qpn << 21) | (pmtu << 18) | count))
 
     async def produce():
         for packed, _ in vectors:

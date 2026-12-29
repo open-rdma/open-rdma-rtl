@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 
-EXCLUDED_PARTS = {"reference", "build", "_bmad-output", ".archify", ".git"}
+EXCLUDED_PARTS = {"reference", "build", "results", "_bmad-output", ".archify", ".git"}
 EXPECTED_PACKAGES = {
     "CommonTypes": "shared/bsv/common/CommonTypes.bsv",
     "TxTypes": "shared/bsv/tx/TxTypes.bsv",

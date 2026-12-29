@@ -114,6 +114,9 @@ module mkE2eTop(E2eTopIfc);
     mkConnection(retx.packetGrantOut, tap.grantIn);
     mkConnection(tap.sentOut, retx.sentEventIn);
     mkConnection(tap.replayWriteOut, replay.writeIn);
+    mkConnection(retx.replayAllocateOut, replay.allocateIn);
+    mkConnection(retx.replayRetireOut, replay.retireIn);
+    mkConnection(replay.retiredOut, retx.replayRetiredIn);
 
     // 重传链路：M11 -> M3 retry ingress；fetch 由 replay store 提供。
     mkConnection(retx.m3DescOut, bridge.retxDescriptorIn);
@@ -122,6 +125,13 @@ module mkE2eTop(E2eTopIfc);
     mkConnection(bridge.payloadOut, m3.retryPayloadIn);
     mkConnection(retx.fetchReqOut, replay.fetchReqIn);
     mkConnection(replay.fetchBeatOut, retx.fetchBeatIn);
+
+    // Intentional production sink for the RetxTop observation mirror.  M9 has
+    // already received its exactly-once copy inside RetxTop; drain the mirror
+    // so an unobserved production run can never backpressure lease completion.
+    rule drainRetxRetryDone (retx.retryDoneOut.notEmpty == 1);
+        retx.retryDoneOut.deq;
+    endrule
 
     // RX 本地 feedback 同时驱动 M9 scoreboard 与 CPU 观测端口。
     mkConnection(rx.feedback, feedbackTap.feedbackIn);

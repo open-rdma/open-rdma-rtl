@@ -118,10 +118,15 @@ def export(bsc: str, tools: Path, bdir: Path, output: Path, fifo_logic: bool = F
         lane_mapped, count = re.subn(
             r"\bSizedFIFO(?P<params>\s*#\([^;]*?\))(?P<space>\s+)completionQ(?P<open>\s*\()",
             r"SizedFIFOLogic\g<params>\g<space>completionQ\g<open>", lane_source, flags=re.S)
-        if count != 1 or lane_mapped.replace("SizedFIFOLogic", "SizedFIFO") != lane_source:
-            raise RuntimeError("Expected one unchanged M7 completion FIFO specialization")
-        (rtl / "mkRxDmaLane.v").write_text(lane_mapped)
-        logic_fifo_instances.extend(f"dma_lanes_{lane}|completionQ" for lane in range(4))
+        if count == 1 and lane_mapped.replace("SizedFIFOLogic", "SizedFIFO") == lane_source:
+            (rtl / "mkRxDmaLane.v").write_text(lane_mapped)
+            logic_fifo_instances.extend(f"dma_lanes_{lane}|completionQ" for lane in range(4))
+        elif count == 0 and len(re.findall(
+                r"\bFIFO(?:1|2)\s*#\([^;]*?\)\s+completionQ\s*\(", lane_source, flags=re.S)) == 1:
+            # Native register FIFOs have no RAM primitive to remap.
+            pass
+        else:
+            raise RuntimeError("Expected one recognized M7 completion FIFO primitive")
     (rtl / "rx_core_benchmark.v").write_text(wrapper, encoding="ascii")
     names = sorted([*by_name, "rx_core_benchmark.v", *extra_names])
     (output / "rx.f").write_text("".join(f"rtl/{name}\n" for name in names))

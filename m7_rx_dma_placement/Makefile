@@ -96,7 +96,7 @@ test-benchmark-rtl:
 	SIM=$(SIM) BSC=$(BSC) PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
 		$(PYTHON) -m openrdma_flow_tb.sim.runner --project-root $(CURDIR) \
 		--config tools/benchmark_sim_config.py --target benchmark_rtl --suite short
-	$(PYTHON) -c 'import xml.etree.ElementTree as E; r=E.parse("build/benchmark-rtl-test/$(SIM)/results-benchmark_rtl-short.xml").getroot(); assert len(r.findall(".//testcase")) == 10 and not any(r.findall(".//"+t) for t in ("failure", "error", "skipped"))'
+	$(PYTHON) -c 'import xml.etree.ElementTree as E; r=E.parse("build/benchmark-rtl-test/$(SIM)/results-benchmark_rtl-short.xml").getroot(); assert len(r.findall(".//testcase")) == 26 and not any(r.findall(".//"+t) for t in ("failure", "error", "skipped"))'
 
 .PHONY: test-retire-pipeline
 test-retire-pipeline:

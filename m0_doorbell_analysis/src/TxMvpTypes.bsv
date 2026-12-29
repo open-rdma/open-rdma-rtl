@@ -8,7 +8,7 @@ typedef Bit#(24) TxQpn;
 typedef Bit#(18) TxSlotId;
 typedef Bit#(24) TxPsn;
 typedef Bit#(25) TxLength;
-typedef Bit#(17) TxPsnCount;
+typedef Bit#(18) TxPsnCount;
 typedef Bit#(16) TxRequestId;
 typedef Bit#(16) TxDmaSeq;
 
@@ -107,6 +107,7 @@ typedef struct {
 typedef struct {
     TxQpn qpn;
     TxLength len;
+    Bool mrcProfile;
 } QpReserveReq deriving(Bits, Eq, FShow);
 
 typedef struct {
@@ -134,6 +135,7 @@ typedef struct {
     Bit#(64) remoteAddr;
     TxLength len;
     Bit#(32) remoteKey;
+    Bool mrcProfile;
 } TxWorkRequest deriving(Bits, Eq, FShow);
 
 typedef struct {
@@ -142,6 +144,7 @@ typedef struct {
     Bit#(64) mrBaseVa;
     TxPteIndex pgtOffset;
     Bit#(6) pageShift;
+    Bool mrcProfile;
 } MrAdmittedRequest deriving(Bits, Eq, FShow);
 
 typedef struct {
@@ -156,6 +159,7 @@ typedef struct {
     Bit#(64) mrBaseVa;
     TxPteIndex pgtOffset;
     Bit#(6) pageShift;
+    Bool mrcProfile;
     Bit#(64) remoteAddr;
     TxLength len;
     Bit#(32) remoteKey;
@@ -180,6 +184,7 @@ typedef struct {
     TxPsn startPsn;
     TxPsnCount psnCount;
     TxLength messageLength;
+    Bool mrcProfile;
     Bit#(64) physicalAddr;
     Bit#(64) remoteAddr;
     TxLength len;
@@ -197,6 +202,7 @@ typedef struct {
     TxPsn startPsn;
     TxPsnCount psnCount;
     TxLength messageLength;
+    Bool mrcProfile;
     TxDmaSeq dmaSeq;
     Bit#(64) physicalAddr;
     Bit#(64) remoteAddr;
@@ -240,12 +246,29 @@ function Bool txPmtuIsValid(Bit#(3) pmtu);
     return pmtu <= 3'd4;
 endfunction
 
+function TxPsnCount txPacketCountForProfile(TxLength len, Bit#(3) pmtu, Bool mrcProfile);
+    if (mrcProfile) begin
+        Bit#(25) lastByte = len == 0 ? 0 : len - 1;
+        Bit#(18) continuation = 0;
+        case (pmtu)
+            3'd0: continuation = 18'd1 + truncate(lastByte >> 8);
+            3'd1: continuation = 18'd1 + truncate(lastByte >> 9);
+            3'd2: continuation = 18'd1 + truncate(lastByte >> 10);
+            3'd3: continuation = 18'd1 + truncate(lastByte >> 11);
+            3'd4: continuation = 18'd1 + truncate(lastByte >> 12);
+            default: continuation = 0;
+        endcase
+        return len == 0 ? 0 : continuation;
+    end else
+        return txPacketCount(len, pmtu);
+endfunction
+
 // Header-aware packet count for a message of `len` bytes at PMTU code `pmtu`.
 // RoCEv2 first packet carries BTH+RETH (28 B) and continuation packets BTH
 // (12 B); the PMTU budget includes headers. The numerical formula MUST stay
 // aligned with packetCountForMessage in the Phase-A TxTypes package. M0's
-// 16 MiB limit fits its 17-bit count; the wider Phase-A interface uses 18 bits
-// and M0MessageAdapter zero-extends this value.
+// 16 MiB limit fits its 18-bit count; the Phase-A interface also uses 18 bits.
+// M0MessageAdapter zero-extends this value.
 function TxPsnCount txPacketCount(TxLength len, Bit#(3) pmtu);
     // firstLimit = contLimit - 16, hence ceil((len-firstLimit)/contLimit)
     // is floor((len+15)/contLimit). Keep the division constants explicit.
@@ -260,7 +283,7 @@ function TxPsnCount txPacketCount(TxLength len, Bit#(3) pmtu);
         // Preserve the original 13-bit subtraction for unsupported PMTU codes.
         default: continuation = numerator / 26'd8180;
     endcase
-    return len == 0 ? 0 : 17'd1 + truncate(continuation);
+    return len == 0 ? 0 : 18'd1 + truncate(continuation);
 endfunction
 
 function Bool txPageShiftIsValid(Bit#(6) pageShift);

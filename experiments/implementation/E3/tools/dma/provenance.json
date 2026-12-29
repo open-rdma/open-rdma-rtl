@@ -1,0 +1,51 @@
+{
+  "generator": "derive_dma.py",
+  "generator_sha256": "c96038c4fe4af8c4086fd2bb182c955613c4bf49386304a03eeed8f643ed2117",
+  "held_fixed": [
+    "8-message normalizer CAM/tracker",
+    "M2 message contexts",
+    "3-bit slot/13-bit generation external tag ABI"
+  ],
+  "production_sha256": {
+    "DmaEngine.bsv": "f3c78a6bdf922eabcf13c4216491a75314cc53f65e62b524431d7010fb1699a5",
+    "DmaTypes.bsv": "caacc466cace5568799a36ce352fc00e85c4efbb7bbd07406eef4f8801b7e70b"
+  },
+  "variants": {
+    "1": {
+      "generation_bits": 13,
+      "outstanding": 1,
+      "slot_bits": 3,
+      "source_sha256": {
+        "DmaEngine.bsv": "2348f78cc1e11d00780fc2e888f810ac1a0c50ca83e486c438dd3d5ea24f0d93",
+        "DmaTypes.bsv": "caacc466cace5568799a36ce352fc00e85c4efbb7bbd07406eef4f8801b7e70b"
+      }
+    },
+    "2": {
+      "generation_bits": 13,
+      "outstanding": 2,
+      "slot_bits": 3,
+      "source_sha256": {
+        "DmaEngine.bsv": "a12c49ae99ec4faa20c6b24b340db003e97351f102bacd31d8503c2a595bf8ea",
+        "DmaTypes.bsv": "caacc466cace5568799a36ce352fc00e85c4efbb7bbd07406eef4f8801b7e70b"
+      }
+    },
+    "4": {
+      "generation_bits": 13,
+      "outstanding": 4,
+      "slot_bits": 3,
+      "source_sha256": {
+        "DmaEngine.bsv": "4db95423d0f4e1e9c9bdd035357922447f7a9e96624b0979348d843ba2ec0bc9",
+        "DmaTypes.bsv": "caacc466cace5568799a36ce352fc00e85c4efbb7bbd07406eef4f8801b7e70b"
+      }
+    },
+    "8": {
+      "generation_bits": 13,
+      "outstanding": 8,
+      "slot_bits": 3,
+      "source_sha256": {
+        "DmaEngine.bsv": "020cbbbc00fef7c5c1ce392e8d22ef252e3fc94ec8d89a2e218106d9de58b455",
+        "DmaTypes.bsv": "caacc466cace5568799a36ce352fc00e85c4efbb7bbd07406eef4f8801b7e70b"
+      }
+    }
+  }
+}

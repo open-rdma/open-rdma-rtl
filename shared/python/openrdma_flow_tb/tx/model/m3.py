@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from openrdma_flow_tb.cocotb_bsv import Struct
 from openrdma_flow_tb.common import (
-    Bit1, Bit2, Bit3, Bit4, Bit8, Bit13, Bit16, Bit18, Bit24, Bit25, Bit32,
+    Bit1, Bit2, Bit3, Bit4, Bit6, Bit8, Bit13, Bit16, Bit18, Bit24, Bit25, Bit32,
     Bit48, Bit64, Bit256,
 )
 from openrdma_flow_tb.tx.model.m2 import (
@@ -70,13 +70,13 @@ class MrcEvEntryConfig(Struct):
         adminEnable=Bit1,
         entropy=Bit32,
         channel=Bit2,
-        pathId=Bit8,
+        pathId=Bit6,
     )
 
 
 class MrcPathTableEntry(Struct):
     _members_def = OrderedDict(
-        pathId=Bit8,
+        pathId=Bit6,
         outerDstIp=Bit32,
         localPort=Bit2,
         channel=Bit2,
@@ -268,8 +268,13 @@ def mrc_header_bytes(
         )
         + int(descriptor.psn).to_bytes(3, "big")
     )
-    # RQMSN is undefined for normal Write and is encoded as zero.
+    # RQMSN is undefined for normal Write. In this local profile the 16-bit
+    # zero reserved field precedes the big-endian MSN on the wire.
     meth = b"\x00\x00" + int(descriptor.mrcMsn).to_bytes(2, "big")
+    # This experimental local profile carries BTH+METH+RETH on every opcode.
+    # The actual channel-byte contract is ADDR/RKEY/MSGLEN. Literal captured
+    # frames (for ADDR=0x200000000000, RKEY=0x55667788, MSGLEN=1) contain
+    # 0000200000000000 55667788 00000001.
     reth = (
         int(descriptor.remoteAddr).to_bytes(8, "big")
         + int(descriptor.remoteKey).to_bytes(4, "big")

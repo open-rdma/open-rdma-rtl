@@ -25,6 +25,18 @@ TARGETS = {
         "verilog_dir": "build/m0doorbellchain/verilog",
         "cocotb_dir": "build/m0doorbellchain/cocotb",
     },
+    "m0mrc64chain": {
+        "hdl_toplevel": "mkTestM0MrcChain",
+        "short_modules": ("tests.test_m0_mrc64_chain",),
+        "verilog_dir": "build/m0mrc64chain/verilog",
+        "cocotb_dir": "build/m0mrc64chain/cocotb",
+    },
+    "m0mrcchain": {
+        "hdl_toplevel": "mkTestM0MrcChain",
+        "short_modules": ("tests.test_m0_mrc_chain",),
+        "verilog_dir": "build/m0mrcchain/verilog",
+        "cocotb_dir": "build/m0mrcchain/cocotb",
+    },
 }
 
 TARGETS["production"] = {

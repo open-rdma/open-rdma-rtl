@@ -19,8 +19,78 @@ from openrdma_flow_tb.rx.model.types import (
 from openrdma_flow_tb.rx.model.wire import (
     OP_WRITE_FIRST,
     build_frame,
+    ipv4_checksum,
     wire_beats,
 )
+from openrdma_flow_tb.tx.model.m2 import (
+    MessageContext,
+    WIRE_MRC_IPV4_ECMP_NO_ICRC,
+    packetize,
+)
+from openrdma_flow_tb.tx.model.m3 import MacIpConfig, expected_frame
+
+
+MRC_BUFFER_CFG = MacIpConfig(
+    srcMac=0x66778899AABB,
+    dstMac=0x112233445566,
+    srcIp=0x0A000001,
+    dstIp=0x0A000002,
+)
+MRC_MAX_FRAME_BYTES = 74 + 4096 + 3
+MRC_PMTU_CODE = 4
+
+
+def max_pmtu_mrc_frame() -> bytes:
+    """Build the 4173-byte physical boundary from the real TX header oracle."""
+    payload = bytes((index * 37 + 11) & 0xFF for index in range(4096))
+    context = MessageContext(
+        requestId=3,
+        qpn=99,
+        destQpn=7,
+        slotId=2,
+        debugSeq=1,
+        pmtu=MRC_PMTU_CODE,
+        startPsn=0x3456,
+        psnCount=0,
+        remoteAddr=0x1122334455667788,
+        remoteKey=0x89ABCDEF,
+        len=len(payload),
+        wireProfile=WIRE_MRC_IPV4_ECMP_NO_ICRC,
+        evProfileId=0,
+        mrcMsn=0x3456,
+        mrcMsnValid=1,
+    )
+    packets = packetize(context, payload)
+    assert len(packets) == 1
+    packet = packets[0]
+    assert int(packet.descriptor.payloadLength) == 4096
+    emitted = expected_frame(
+        packet.descriptor,
+        packet.payload,
+        MRC_BUFFER_CFG,
+        entropy=0xBEEF,
+        outer_dst_ip=0x0A640001,
+    )
+    raw = emitted.data
+    assert len(raw) == 4170  # header 74 + payload 4096 + actual full-PMTU pad 0
+    assert int.from_bytes(raw[16:18], "big") == len(raw) - 14
+    assert int.from_bytes(raw[38:40], "big") == len(raw) - 34
+    assert raw[43] >> 4 == 0
+    assert raw[58:66] == (0x1122334455667788).to_bytes(8, "big")
+    assert raw[66:70] == (0x89ABCDEF).to_bytes(4, "big")
+    assert raw[70:74] == (4096).to_bytes(4, "big")
+
+    # The request reserves the worst-case 74 + 4096 + 3 physical envelope.
+    # Full PMTU has zero real pad, so extend with three zero pad bytes and
+    # declare pad=3 for a self-consistent literal 4173-byte byte-stream input.
+    padded = bytearray(raw + b"\x00" * (MRC_MAX_FRAME_BYTES - len(raw)))
+    padded[43] = (padded[43] & 0xCF) | 0x30
+    padded[16:18] = (len(padded) - 14).to_bytes(2, "big")
+    padded[38:40] = (len(padded) - 34).to_bytes(2, "big")
+    padded[24:26] = b"\x00\x00"
+    padded[24:26] = ipv4_checksum(bytes(padded[14:34])).to_bytes(2, "big")
+    assert len(padded) == 4173
+    return bytes(padded)
 
 
 class PacketBufferTB:
@@ -50,12 +120,12 @@ class PacketBufferTB:
 async def test_length_budget_boundaries_and_recovery(dut):
     tb = PacketBufferTB(dut)
     await reset_dut(dut)
-    valid_lengths = (1, 31, 32, 33, 4095, 4096, 4106, 4107, 4128, 4137, 4138)
+    valid_lengths = (1, 31, 32, 33, 4095, 4096, 4106, 4107, 4128, 4137, 4138, 4170, 4173)
     for lane in range(4):
-        for length in (*valid_lengths, 4139, 4160, 4161, 1):
+        for length in (*valid_lengths, 4139, 4174, 4160, 4161, 1):
             payload = bytes((index * 29 + lane * 13) & 255 for index in range(length))
             await tb.send(lane, payload)
-            if length <= 4138:
+            if length <= 4173:
                 frame = await pipe_get(tb.frames[lane], tb.clock, RxBufferedFrame)
                 assert int(frame.bytes) == length
                 assert int(frame.beats) == (length + 31) // 32
@@ -65,10 +135,39 @@ async def test_length_budget_boundaries_and_recovery(dut):
                 assert int(response.low) == expected_word(payload, last)
                 await pipe_put(tb.releases[lane], tb.clock, RxBufferRelease(tag=frame.tag))
             else:
-                error = await pipe_get(tb.errors[lane], tb.clock, RxError)
+                error = await pipe_get(tb.errors[lane], tb.clock, RxError, cycles=100)
                 assert int(error.code) == 0
                 await assert_pipe_empty(tb.frames[lane], tb.clock)
         await assert_pipe_empty(tb.errors[lane], tb.clock)
+
+
+@cocotb.test(timeout_time=1_000_000, timeout_unit="ns")
+async def test_mrc_pmtu_physical_frame_boundary(dut):
+    tb = PacketBufferTB(dut)
+    await reset_dut(dut)
+    raw = max_pmtu_mrc_frame()
+    assert len(raw) == 4173
+    # M4 counts physical wire bytes, independent of BTH pad semantics. The
+    # stimulus starts from the actual 4170-byte TX oracle and extends to the
+    # worst-case 4173-byte envelope; all 4173 bytes must fit in M4.
+    await tb.send(0, raw)
+    frame = await pipe_get(tb.frames[0], tb.clock, RxBufferedFrame, cycles=1000)
+    assert int(frame.bytes) == 4173
+    assert int(frame.beats) == (4173 + 31) // 32
+    last = (4173 - 1) // 32
+    response = await tb.read_word(0, frame, last)
+    assert int(response.valid) == 1
+    assert int(response.low) == expected_word(raw, last)
+    await pipe_put(tb.releases[0], tb.clock, RxBufferRelease(tag=frame.tag))
+
+    # Exact capacity plus one byte must still be rejected with recovery.
+    await tb.send(0, raw + b"\x00")
+    error = await pipe_get(tb.errors[0], tb.clock, RxError)
+    assert int(error.code) == 0
+    await assert_pipe_empty(tb.frames[0], tb.clock)
+    await tb.send(0, b"recovered")
+    recovered = await pipe_get(tb.frames[0], tb.clock, RxBufferedFrame)
+    assert int(recovered.bytes) == len(b"recovered")
 
 
 @cocotb.test()
@@ -362,3 +461,63 @@ async def test_invalid_reads_error_backpressure_and_ordering(dut):
     await with_timeout(producer, 20_000, "ns")
     await with_timeout(consumer, 20_000, "ns")
     await assert_pipe_empty(tb.errors[1], tb.clock)
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_release_other_slot_progresses_with_blocked_read_responses(dut):
+    tb = PacketBufferTB(dut)
+    await reset_dut(dut)
+    a_data, b_data = bytes(range(64)), bytes((i * 13) & 255 for i in range(512))
+    await tb.send(0, a_data)
+    a = await pipe_get(tb.frames[0], tb.clock, RxBufferedFrame)
+    await tb.send(0, b_data)
+    b = await pipe_get(tb.frames[0], tb.clock, RxBufferedFrame)
+    for slot in range(14):
+        await tb.send(0, bytes([slot + 2]) * 32)
+        await pipe_get(tb.frames[0], tb.clock, RxBufferedFrame)
+    for index in range(12):
+        await pipe_put(tb.read_inputs[0], tb.clock, RxPayloadReadRequest(tag=b.tag, wordIndex=index))
+    await pipe_put(tb.releases[0], tb.clock, RxBufferRelease(tag=a.tag))
+    c_data = bytes((i * 7 + 3) & 255 for i in range(65))
+    await tb.send(0, c_data)
+    c = await with_timeout(pipe_get(tb.frames[0], tb.clock, RxBufferedFrame), 1, "us")
+    assert int(c.tag.slot) == int(a.tag.slot)
+    assert int(c.tag.generation) != int(a.tag.generation)
+    # B remains pinned, although the older A slot was released and reused.
+    for index in range(12):
+        response = await pipe_get(tb.read_outputs[0], tb.clock, RxPayloadReadResponse)
+        assert int(response.valid) == 1 and int(response.tag.pack()) == int(b.tag.pack())
+        assert int(response.wordIndex) == index
+        assert int(response.low) == expected_word(b_data, index)
+    response = await tb.read_word(0, c, 0)
+    assert int(response.valid) == 1 and int(response.low) == expected_word(c_data, 0)
+    stale = await tb.read_word(0, a, 0)
+    assert int(stale.valid) == 0
+    assert int((await pipe_get(tb.errors[0], tb.clock, RxError)).code) == 6
+
+
+@cocotb.test(timeout_time=100, timeout_unit="us")
+async def test_release_waits_for_own_slot_reads_before_forced_reuse(dut):
+    tb = PacketBufferTB(dut)
+    await reset_dut(dut)
+    held = []
+    old_data = bytes((i * 11 + 5) & 255 for i in range(512))
+    for slot in range(16):
+        await tb.send(0, old_data if slot == 0 else bytes([slot]) * 32)
+        held.append(await pipe_get(tb.frames[0], tb.clock, RxBufferedFrame))
+    a = held[0]
+    for index in range(12):
+        await pipe_put(tb.read_inputs[0], tb.clock, RxPayloadReadRequest(tag=a.tag, wordIndex=index))
+    await pipe_put(tb.releases[0], tb.clock, RxBufferRelease(tag=a.tag))
+    new_data = bytes((i * 17 + 9) & 255 for i in range(65))
+    await tb.send(0, new_data)
+    await assert_pipe_empty(tb.frames[0], tb.clock, cycles=24)
+    for index in range(12):
+        response = await pipe_get(tb.read_outputs[0], tb.clock, RxPayloadReadResponse)
+        assert int(response.valid) == 1 and int(response.low) == expected_word(old_data, index)
+    c = await with_timeout(pipe_get(tb.frames[0], tb.clock, RxBufferedFrame), 1, "us")
+    assert int(c.tag.slot) == int(a.tag.slot)
+    assert int(c.tag.generation) != int(a.tag.generation)
+    response = await tb.read_word(0, c, 0)
+    assert int(response.valid) == 1 and int(response.low) == expected_word(new_data, 0)
+    await assert_pipe_empty(tb.errors[0], tb.clock)

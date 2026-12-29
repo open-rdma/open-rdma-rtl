@@ -47,7 +47,10 @@ from m0_chain_model import (
     make_token,
     packet_count,
 )
-from openrdma_flow_tb.tx.model.m2 import MessageContext, WIRE_LEGACY_PRIVATE, packetize
+from openrdma_flow_tb.tx.model.m2 import (
+    MessageContext, WIRE_LEGACY_PRIVATE, WIRE_MRC_IPV4_ECMP_NO_ICRC,
+    packet_lengths, packetize,
+)
 from openrdma_flow_tb.tx.model.m3 import MacIpConfig, expected_frame
 
 # pipe_get's default budget is 20_000 cycles (~40 us at the 2 ns clock), which
@@ -115,7 +118,8 @@ class ExpectedMessage:
 
 
 class M0ChainTB:
-    def __init__(self, dut, *, doorbell_bar_offset: int | None = None) -> None:
+    def __init__(self, dut, *, doorbell_bar_offset: int | None = None,
+                 mrc_controls: bool = False) -> None:
         self.dut = dut
         self.clock = dut.CLK
         self.resetn = dut.RST_N
@@ -140,6 +144,25 @@ class M0ChainTB:
         self.done = PipeOut(dut, "dmaMessageDonePipeOut", self.clock)
         self.config = PipeIn(dut, "configPipeIn", self.clock)
         self.config_response = PipeOut(dut, "configRespPipeOut", self.clock)
+        optional_m3_pipes = {
+            "source_route_config": "sourceRouteConfigPipeIn",
+            "ev_entry_config": "evEntryConfigPipeIn",
+            "path_table_config": "pathTableConfigPipeIn",
+            "ev_policy_config": "evPolicyConfigPipeIn",
+            "port_status": "portStatusPipeIn",
+            "path_feedback": "pathFeedbackPipeIn",
+            "probes": "probePipeOut",
+            "no_path": "noPathPipeOut",
+        }
+        # PipeIn/PipeOut constructors do not resolve handles until a method is
+        # used, so these adapters are harmless for legacy tops that omit them.
+        for attribute, signal in optional_m3_pipes.items():
+            if not mrc_controls:
+                continue
+            if signal.endswith("PipeIn"):
+                setattr(self, attribute, PipeIn(dut, signal, self.clock))
+            else:
+                setattr(self, attribute, PipeOut(dut, signal, self.clock))
         # TxEgressEvent backpressures the encoder until it is drained, so the
         # chain keeps a background consumer even when it does not inspect it.
 
@@ -237,16 +260,31 @@ def engine_specs(requests: tuple[TxDmaReadRequest, ...]) -> tuple[EngineChunkSpe
 
 
 def expect_message(
-    model, spec: M0Submission
+    model, spec: M0Submission, *, mrc: bool = False
 ) -> ExpectedMessage:
     """Ask the M0 reference model for a submission and derive every expectation."""
-    token = make_token(slot_id=spec.slot_id, length=spec.length, debug_seq=spec.debug_seq)
-    requests = tuple(model.submit(qpn=spec.qpn, token=token))
+    previous = model.mrc_profile
+    model.mrc_profile = mrc
+    try:
+        token = make_token(slot_id=spec.slot_id, length=spec.length, debug_seq=spec.debug_seq)
+        requests = tuple(model.submit(qpn=spec.qpn, token=token))
+    finally:
+        model.mrc_profile = previous
     assert requests, "reference model produced no requests"
     context = spec_context(requests[0])
+    if mrc:
+        context = MessageContext(
+            requestId=context.requestId, qpn=context.qpn, destQpn=context.destQpn,
+            slotId=context.slotId, debugSeq=context.debugSeq, pmtu=context.pmtu,
+            startPsn=context.startPsn, psnCount=context.psnCount,
+            remoteAddr=context.remoteAddr, remoteKey=context.remoteKey, len=context.len,
+            wireProfile=WIRE_MRC_IPV4_ECMP_NO_ICRC,
+            evProfileId=0, mrcMsn=(0x4000 + 7 * int(requests[0].requestId)) & 0xffff,
+            mrcMsnValid=1)
     payload = payload_of(requests)
     assert len(payload) == spec.length == int(context.len)
-    assert int(context.psnCount) == packet_count(spec.length, int(context.pmtu))
+    assert int(context.psnCount) == len(packet_lengths(
+        spec.length, int(context.pmtu), int(context.wireProfile)))
     assert len(requests) == int(requests[-1].dmaSeq) + 1
     assert int(requests[-1].isLast) == 1
     return ExpectedMessage(
@@ -292,6 +330,11 @@ async def run_m0_chain_scenario(
     serial_dma: bool = False,
     metrics: M0ChainScenarioMetrics | None = None,
     timeout_ns: int = 3_000_000,
+    mrc: bool = False,
+    frame_options: dict[int, dict] | None = None,
+    route_by_channel: dict[int, dict] | None = None,
+    captured_frames: list[dict] | None = None,
+    on_dma_request=None,
 ) -> None:
     if request_latency_cycles < 0:
         raise ValueError("request_latency_cycles 不能为负数")
@@ -302,7 +345,7 @@ async def run_m0_chain_scenario(
 
     await configure(tb, cfg, channel_enable=channel_enable)
 
-    expected = [expect_message(model, spec) for spec in specs]
+    expected = [expect_message(model, spec, mrc=mrc) for spec in specs]
     chunk_records = [
         (message_id, chunk)
         for message_id, message in enumerate(expected)
@@ -314,10 +357,25 @@ async def run_m0_chain_scenario(
         for packet in message.packets
     ]
     expected_packets = [packet for _, packet in packet_records]
-    expected_frames = [
-        expected_frame(packet.descriptor, packet.payload, cfg)
-        for packet in expected_packets
-    ]
+    frame_options = frame_options or {}
+    if route_by_channel is not None and captured_frames is None:
+        raise ValueError("route_by_channel requires captured_frames")
+    if route_by_channel is not None and not mrc:
+        raise ValueError("route_by_channel applies only to the MRC profile")
+    expected_frames = []
+    for message_id, packet in packet_records:
+        options_for_frame = frame_options.get(
+            (message_id, int(packet.descriptor.packetIndex)),
+            frame_options.get(message_id, {}))
+        if route_by_channel is None:
+            expected_frames.append(
+                expected_frame(packet.descriptor, packet.payload, cfg, **options_for_frame))
+        else:
+            expected_frames.append(None)
+    if captured_frames is not None:
+        captured_frames.extend(dict(message_id=message_id, packet_index=int(packet.descriptor.packetIndex),
+            channel=0, expected_frame_hex="" if expected is None else expected.data.hex(), time_ps=0)
+            for (message_id, packet), expected in zip(packet_records, expected_frames))
     if metrics is not None:
         metrics.submission_accept_ps.clear()
         metrics.dma_request_issue_ps.clear()
@@ -355,6 +413,8 @@ async def run_m0_chain_scenario(
             actual = DmaReadRequest.unpack(
                 await _pipe_get(tb.dma_request, tb.clock)
             )
+            if on_dma_request is not None:
+                await on_dma_request(actual, request_index)
             _compare_request(chunk, actual, request_index)
             pending_dma.append(
                 (actual, message_id, _cycle() + request_latency_cycles)
@@ -443,10 +503,25 @@ async def run_m0_chain_scenario(
                     return
                 index, expected = item
                 actual = await collect_frame(tb, channel)
+                if expected is None:
+                    descriptor = packet_records[index][1].descriptor
+                    expected = expected_frame(descriptor, packet_records[index][1].payload,
+                                              cfg, **route_by_channel[channel])
                 if metrics is not None:
                     metrics.frame_eof_ps[index] = int(get_sim_time("ps"))
                     metrics.frame_channels[index] = channel
+                if captured_frames is not None and mrc:
+                    expected_path = int.from_bytes(expected.data[30:34], "big") & 0xFF
+                    actual_path = int.from_bytes(bytes(actual.data)[30:34], "big") & 0xFF
+                    tb.dut._log.info("MRC frame[%d] req=%d psn=%#x expected_path=%d actual_path=%d channel=%d",
+                        index, actual.request_id, int(actual.psn), expected_path, actual_path, channel)
                 _compare_frame(expected, actual, index)
+                if captured_frames is not None:
+                    row = captured_frames[index]
+                    expected_hex = expected.data.hex()
+                    row.update(channel=channel, actual_frame_hex=bytes(actual.data).hex(),
+                               expected_frame_hex=expected_hex, time_ps=int(get_sim_time("ps")))
+                    assert row["actual_frame_hex"] == row["expected_frame_hex"]
 
         workers = [cocotb.start_soon(channel_worker(channel)) for channel in range(4)]
         for index, packet in enumerate(expected_packets):

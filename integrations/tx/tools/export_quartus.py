@@ -10,6 +10,25 @@ import runpy
 import shutil
 
 
+def reset_wrapper(text: str, core: str, top: str) -> str:
+    ports = re.findall(r"^\s*(input|output)\s+(?:\[(\d+)\s*:\s*(\d+)\]\s*)?(\w+)\s*;", text, re.M)
+    if not ports or not {"CLK", "RST_N"} <= {p[3] for p in ports}:
+        raise RuntimeError("Unrecognized production top interface")
+    declarations, connections = [], []
+    for direction, msb, lsb, name in ports:
+        width = f"[{msb}:{lsb}] " if msb else ""
+        declarations.append(f"    {direction} {width}{name};")
+        connections.append(f"        .{name}({'boundary_RST_N' if name == 'RST_N' else name})")
+    # All data/control ports use protocol-preserving FIFOs inside mkTxTop.
+    # Sample reset only, so recovery/removal from this register remains timed.
+    return ("// Real BSV FIFO boundaries; no sampled EN/RDY protocol.\n"
+               f"module {top}(" + ", ".join(p[3] for p in ports) + ");\n"
+               + "\n".join(declarations)
+               + "\n    (* preserve *) reg boundary_RST_N;\n"
+               "    always @(posedge CLK) boundary_RST_N <= RST_N;\n"
+               f"    {core} dut(\n" + ",\n".join(connections) + "\n    );\nendmodule\n")
+
+
 def export(bsc: str, tools: Path, bdir: Path, output: Path) -> dict:
     if output.exists():
         raise RuntimeError(f"Refusing to replace existing bundle: {output}")
@@ -26,23 +45,7 @@ def export(bsc: str, tools: Path, bdir: Path, output: Path) -> dict:
     required = {"mkTxTop.v", "mkTxMvp.v", "mkDmaEngine.v", "mkPacketAssemblyEngine.v", "mkDmaPhaseAIntegration.v"}
     if not required <= by_name.keys():
         raise RuntimeError(f"Production TX dependencies missing: {required - by_name.keys()}")
-    text = by_name["mkTxTop.v"].read_text()
-    ports = re.findall(r"^\s*(input|output)\s+(?:\[(\d+)\s*:\s*(\d+)\]\s*)?(\w+)\s*;", text, re.M)
-    if not ports or not {"CLK", "RST_N"} <= {p[3] for p in ports}:
-        raise RuntimeError("Unrecognized production top interface")
-    declarations, connections = [], []
-    for direction, msb, lsb, name in ports:
-        width = f"[{msb}:{lsb}] " if msb else ""
-        declarations.append(f"    {direction} {width}{name};")
-        connections.append(f"        .{name}({'boundary_RST_N' if name == 'RST_N' else name})")
-    # All data/control ports use protocol-preserving FIFOs inside mkTxTop.
-    # Sample reset only, so recovery/removal from this register remains timed.
-    wrapper = ("// Full TX with real BSV FIFO boundaries; no sampled EN/RDY protocol.\n"
-               "module tx_core_benchmark(" + ", ".join(p[3] for p in ports) + ");\n"
-               + "\n".join(declarations)
-               + "\n    (* preserve *) reg boundary_RST_N;\n"
-               "    always @(posedge CLK) boundary_RST_N <= RST_N;\n"
-               "    mkTxTop dut(\n" + ",\n".join(connections) + "\n    );\nendmodule\n")
+    wrapper = reset_wrapper(by_name["mkTxTop.v"].read_text(), "mkTxTop", "tx_core_benchmark")
     rtl = output / "rtl"
     rtl.mkdir(parents=True)
     for name, source in sorted(by_name.items()):

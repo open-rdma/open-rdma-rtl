@@ -29,7 +29,7 @@ RDMA 数据通路的模块化 BSV/cocotb 树：TX 为 M0–M3，RX 为 M4–M8�
 - active tree 中 `CommonTypes`、`TxTypes`、`RxTypes`、`RetxTypes` 各只能有一个 package 定义；禁止恢复模块内镜像或依赖 `bsc -p` 顺序。
 - Python 公共代码使用 `openrdma_flow_tb.*`，production Retx codec 使用 `openrdma_flow.retx.codec`；禁止测试自行注入 sibling 路径。
 - 分片与 wire header 分离：M2 只产出语义 `PacketDescriptor` 与 payload，Ethernet/IPv4/UDP/BTH/RETH 只在 M3 `MrcHeaders.bsv` 生成。
-- 默认 wire profile 是 `WIRE_LEGACY_PRIVATE`；`WIRE_MRC_IPV4_ECMP_NO_ICRC` 是 TX-only 实验路径。
+- 默认 wire profile 是 `WIRE_LEGACY_PRIVATE`；`WIRE_MRC_IPV4_ECMP_NO_ICRC` 是实验路径，现有 TX 与本地 RX 数据平面回环，但不是标准 MRC 互操作。
 - MRC 的 EV entry 通过 `pathId` 指向 IPv4 Path Table；Path Table（`MrcPathTableEntry`）只选择
   TX 侧 IPv4 outer destination、local port 和 channel，不是 IPv6/SRv6/uSID，也不改变 MRC 头布局。
 - 物理目录变化必须先更新 `shared/make/modules.mk`，构建脚本和 Archify 不得重新散写 sibling 路径。
@@ -39,8 +39,9 @@ RDMA 数据通路的模块化 BSV/cocotb 树：TX 为 M0–M3，RX 为 M4–M8�
 - `TxCommit` 是 packet 进入 M3 per-channel buffer，不是上线或 ACK；`TxEgressEvent` 也不是 MAC 上线时刻或 RTT 起点。
 - `integrations/retx` 只连接 M9/M10/M11 seam；完整闭环在 `integrations/e2e`，不要把 seam 测试当成完整重传数据链路。
 - E2E 的丢包来自测试侧 wire model（frame 不注入 RX）。ICRC/CRC 未实现，因此不能检测 payload 位翻转。
-- M9 的 journal/record 在 ACK 后尚未回收复用；单次 E2E 场景受 64 个 journal slot 限制。M9/M10/M11、Retx seam 与 `integrations/e2e` 的 long target 目前都是显式 short alias。
+- M9 的 SACK/release 不等于物理回收；复用需要 replay allocation/retire/retired 和 M11 lease-done 握手，不能悬空这些 sideband。journal 的 SACK 事实保留到累计 ACK。QP reset 的资源完成不等于 TX/M3/外部 DMA 已排空；具体所有权及有限 generation 契约见 `integrations/e2e/README.md`。
 - 未实现、不得声称合规：ICRC、IPv6/SRv6/uSID、128-bit outer destination、Path Table
-  generation/MTU/ECMP hash 策略、WriteImm、TSETH、on-wire SACK/NACK/Probe，以及 RX 侧实验 wire 解析。
+  generation/MTU/ECMP hash 策略、WriteImm、TSETH、on-wire SACK/NACK/Probe，以及标准 MRC 互操作。
+  RX 已支持本地实验 `WIRE_MRC_IPV4_ECMP_NO_ICRC` 的 M5/M6 数据平面解析与 admission；该 profile 对所有 MRC opcode 使用 74 字节头，不是标准 54 字节 continuation。新的 MRC RX RTL 尚未重新做 Quartus/post-fit 时序签核，不能沿用旧 legacy RX 的 400 MHz 结果。
 
 <!-- /bmad:context -->

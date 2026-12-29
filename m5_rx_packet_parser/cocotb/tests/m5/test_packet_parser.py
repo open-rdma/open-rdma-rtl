@@ -282,6 +282,50 @@ async def test_length_padding_and_message_boundaries(dut):
 
 
 @cocotb.test()
+async def test_legacy_max_logical_frame_4138_is_unchanged(dut):
+    tb = ParserTB(dut)
+    await reset_dut(dut)
+    await tb.configure()
+    # 70-byte first header + 4068-byte maximum legacy first payload.
+    frame = build_frame(
+        opcode=OP_WRITE_FIRST,
+        qpn=7,
+        psn=0x4138,
+        payload=b"L" * 4068,
+        remote_addr=0x2000,
+        rkey=0x12345678,
+        message_bytes=4068,
+    )
+    assert len(frame) == 4138
+    await pipe_put(tb.inputs[0], tb.clock, buffered_frame(frame, tag(0, 1, 3)))
+    packet = await pipe_get(tb.packets[0], tb.clock, RxParsedPacket)
+    assert int(packet.psn) == 0x4138
+    assert int(packet.payloadStart) == 70
+    assert int(packet.payloadBytes) == 4068
+    assert int(packet.messageBytes) == 4068
+    await assert_pipe_empty(tb.error, tb.clock)
+
+    # Same legacy layout at 4139 bytes is outside the unchanged logical cap.
+    too_long = build_frame(
+        opcode=OP_WRITE_FIRST,
+        qpn=7,
+        psn=0x4139,
+        payload=b"L" * 4069,
+        remote_addr=0x2000,
+        rkey=0x12345678,
+        message_bytes=4069,
+    )
+    assert len(too_long) == 4139
+    await pipe_put(tb.inputs[0], tb.clock, buffered_frame(too_long, tag(0, 2, 3)))
+    error = await pipe_get(tb.error, tb.clock, RxError)
+    release = await pipe_get(tb.releases[0], tb.clock, RxBufferRelease)
+    assert int(error.code) == 1
+    assert int(error.psn) == 0x4139
+    assert int(release.tag.pack()) == int(tag(0, 2, 3).pack())
+    await assert_pipe_empty(tb.packets[0], tb.clock)
+
+
+@cocotb.test()
 async def test_configuration_is_not_mixed_across_pipeline_stages(dut):
     tb = ParserTB(dut)
     await reset_dut(dut)

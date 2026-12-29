@@ -15,6 +15,7 @@ OBJECTS = {
             ("reserved0", 8, 56),
             ("qp_epoch", 16, 64),
             ("sack_valid_bits", 16, 80),
+            # Global publication sequence per NIC session, modulo 2**32.
             ("report_generation", 32, 96),
             ("scoreboard_generation", 32, 128),
             ("nic_session_id", 32, 160),

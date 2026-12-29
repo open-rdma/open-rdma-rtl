@@ -44,6 +44,9 @@ interface TxTop;
 
     interface PipeIn#(MrcTxCfgReq) configPipeIn;
     interface PipeOut#(CfgResp) configRespPipeOut;
+    method Action configureProfile(Bool value);
+    method Action configureMrMetadata(TxEvProfileId evProfile,
+                                     Bit#(16) msnBase, Bit#(16) step);
 endinterface
 
 (* synthesize *)
@@ -112,6 +115,15 @@ module mkTxTop(TxTop);
     mkConnection(m0.dmaReadReqOut, glue.requestIn);
     mkConnection(glue.chunkOut, chain.chunkIn);
     mkConnection(glue.contextOut, chain.contextIn);
+
+    method Action configureProfile(Bool value);
+        m0.configureProfile(value);
+    endmethod
+
+    method Action configureMrMetadata(TxEvProfileId evProfile,
+                                     Bit#(16) msnBase, Bit#(16) step);
+        glue.configureMrMetadata(evProfile, msnBase, step);
+    endmethod
 
     interface submissionPipeIn = toPipeIn(boundary_submissionPipeIn);
 

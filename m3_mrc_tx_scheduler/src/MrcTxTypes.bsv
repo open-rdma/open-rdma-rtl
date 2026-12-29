@@ -20,6 +20,11 @@ typedef enum {
     EV_FB_CLEAN
 } MrcPathFeedbackKind deriving(Bits, Eq, FShow);
 
+// The two-level route ID is the concatenation {level0[2:0], level1[2:0]}:
+// pathId = 8 * level0 + level1. The network fabric, not the MRC wire header,
+// decodes these two stages; 64 logical paths share the four physical channels.
+typedef Bit#(6) MrcPathId;
+
 typedef struct {
     TxEvProfileId profileId;
     Bit#(3)       entryIndex;
@@ -27,7 +32,7 @@ typedef struct {
     Bit#(1)       adminEnable;
     Bit#(32)      entropy;
     Bit#(2)       channel;
-    Bit#(8)       pathId;
+    MrcPathId     pathId;
 } MrcEvEntryConfig deriving(Bits, Eq, FShow);
 
 // IPv4 Path Table entry. `outerDstIp` is the IPv4 form of the paper's SRv6
@@ -36,12 +41,12 @@ typedef struct {
 // that port. IPv4-only builds deliberately do not carry a segment list or uSID
 // stack: standard SRv6/uSID requires IPv6 and is out of scope.
 typedef struct {
-    Bit#(8)  pathId;
-    Bit#(32) outerDstIp;
-    Bit#(2)  localPort;
-    Bit#(2)  channel;
-    Bit#(1)  valid;
-    Bit#(1)  adminEnable;
+    MrcPathId pathId;
+    Bit#(32)  outerDstIp;
+    Bit#(2)   localPort;
+    Bit#(2)   channel;
+    Bit#(1)   valid;
+    Bit#(1)   adminEnable;
 } MrcPathTableEntry deriving(Bits, Eq, FShow);
 
 typedef struct {
@@ -80,7 +85,7 @@ typedef struct {
     Bit#(8)       generation;
     Bit#(32)      entropy;
     Bit#(2)       channel;
-    Bit#(8)       pathId;
+    MrcPathId     pathId;
     Bit#(32)      outerDstIp;
     Bit#(2)       localPort;
     Bit#(1)       pathValid;

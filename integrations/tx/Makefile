@@ -9,6 +9,10 @@ TOP_m0chain := mkTestM0Chain
 TOP_FILE_m0chain := tb/TestM0Chain.bsv
 TOP_m0doorbellchain := mkTestM0DoorbellChain
 TOP_FILE_m0doorbellchain := tb/TestM0DoorbellChain.bsv
+TOP_m0mrcchain := mkTestM0MrcChain
+TOP_FILE_m0mrcchain := tb/TestM0MrcChain.bsv
+TOP_m0mrc64chain := mkTestM0MrcChain
+TOP_FILE_m0mrc64chain := tb/TestM0MrcChain.bsv
 TOP_production := mkTxTop
 TOP_FILE_production := src/TxTop.bsv
 TOP := $(TOP_$(TARGET))
@@ -20,19 +24,23 @@ SIM_TARGET := $(TARGET)
 DEFINE_STANDARD_TESTS := 0
 
 ifeq ($(strip $(TOP)),)
-$(error 不支持 TARGET '$(TARGET)'；可用值：integration m0chain m0doorbellchain production)
+$(error 不支持 TARGET '$(TARGET)'；可用值：integration m0chain m0doorbellchain m0mrcchain m0mrc64chain production)
 endif
 
 include $(SHARED_MAKE_DIR)/bsv-cocotb.mk
 
-.PHONY: test test-integration test-m0chain test-m0doorbellchain test-long test-m0chain-long test-negative
-test: test-integration test-m0chain test-m0doorbellchain
+.PHONY: test test-integration test-m0chain test-m0doorbellchain test-m0mrcchain test-m0mrc64chain test-long test-m0chain-long test-negative
+test: test-integration test-m0chain test-m0doorbellchain test-m0mrcchain test-m0mrc64chain
 test-integration:
 	$(MAKE) run TARGET=integration SIM_TARGET=integration SUITE=short SIM=$(SIM) PYTHON=$(PYTHON) BSC=$(BSC)
 test-m0chain:
 	$(MAKE) run TARGET=m0chain SIM_TARGET=m0chain SUITE=short SIM=$(SIM) PYTHON=$(PYTHON) BSC=$(BSC)
 test-m0doorbellchain:
 	$(MAKE) run TARGET=m0doorbellchain SIM_TARGET=m0doorbellchain SUITE=short SIM=$(SIM) PYTHON=$(PYTHON) BSC=$(BSC)
+test-m0mrcchain:
+	$(MAKE) run TARGET=m0mrcchain SIM_TARGET=m0mrcchain SUITE=short SIM=$(SIM) PYTHON=$(PYTHON) BSC=$(BSC)
+test-m0mrc64chain:
+	$(MAKE) run TARGET=m0mrc64chain SIM_TARGET=m0mrc64chain SUITE=short SIM=$(SIM) PYTHON=$(PYTHON) BSC=$(BSC)
 test-long:
 	$(MAKE) run TARGET=integration SIM_TARGET=integration SUITE=long SIM=$(SIM) PYTHON=$(PYTHON) BSC=$(BSC)
 test-m0chain-long:

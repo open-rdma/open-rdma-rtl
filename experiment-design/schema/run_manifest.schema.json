@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://open-rdma.local/schemas/run_manifest.schema.json",
+  "title": "OpenRDMA experiment run manifest",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schema_version", "run_id", "experiment_id", "case_id", "status", "created_utc", "source", "harness", "tools", "top", "parameters", "workload", "measurement", "artifacts", "checker"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "run_id": {"type": "string", "minLength": 1},
+    "experiment_id": {"type": "string", "pattern": "^E[1-6]"},
+    "case_id": {"type": "string", "minLength": 1},
+    "status": {"enum": ["PLANNED", "RUNNING", "UNVALIDATED", "PASS", "COMPLETED", "FAILED", "CANCELLED", "BLOCKED", "EXPECTED_INCOMPLETE"]},
+    "created_utc": {"type": "string", "format": "date-time"},
+    "evidence_level": {"enum": ["model-only", "RTL-only", "network-only", "RTL-loopback", "live-cosimulation", "implementation-only", "bounded-formal"]},
+    "source": {
+      "type": "object",
+      "required": ["git_commit", "git_dirty", "active_source_sha256"],
+      "properties": {
+        "git_commit": {"type": "string"},
+        "git_dirty": {"type": "boolean"},
+        "active_source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "git_status": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "harness": {
+      "type": "object",
+      "required": ["sha256", "files"],
+      "properties": {
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "files": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+      }
+    },
+    "tools": {"type": "object", "minProperties": 1},
+    "top": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "wire_profile": {"type": "string"}}},
+    "parameters": {"type": "object"},
+    "workload": {
+      "type": "object",
+      "required": ["messages", "payload_sizes", "qps", "seeds"],
+      "properties": {
+        "messages": {"type": "integer", "minimum": 1},
+        "payload_sizes": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1}},
+        "qps": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}}]},
+        "qp_ids": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+        "seeds": {"type": "array", "minItems": 1, "items": {"type": "integer"}}
+      }
+    },
+    "model_clock_period_ns": {"type": "number", "exclusiveMinimum": 0},
+    "network": {"type": "object"},
+    "measurement": {
+      "type": "object",
+      "required": ["warmup_messages", "measurement_messages", "drain_policy"],
+      "properties": {
+        "warmup_messages": {"type": "integer", "minimum": 0},
+        "measurement_messages": {"type": "integer", "minimum": 1},
+        "drain_policy": {"type": "string", "minLength": 1}
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "sha256"],
+        "properties": {
+          "path": {"type": "string"},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "bytes": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "checker": {
+      "type": "object",
+      "required": ["version"],
+      "properties": {"version": {"type": "string"}, "result": {"enum": ["PASS", "FAIL", "EXPECTED_INCOMPLETE", "EXPECTED_FATAL", "NOT_RUN"]}, "errors": {"type": "array", "items": {"type": "string"}}}
+    },
+    "limitations": {"type": "array", "items": {"type": "string"}}
+  }
+}

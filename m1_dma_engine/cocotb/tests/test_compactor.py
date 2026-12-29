@@ -1,5 +1,6 @@
 import cocotb
 from cocotb.clock import Clock
+from cocotb.utils import get_sim_time
 from cocotb.triggers import RisingEdge, with_timeout
 from openrdma_flow_tb.cocotb_bsv import PipeIn, PipeOut
 
@@ -88,6 +89,7 @@ async def sustains_full_width_stream_without_structural_bubbles(dut):
     raw = raw_payload_beats(0x55, payload, [(0, 128)] * 16)
     expected = message_beats(payload, 0x55)
     completed = 0
+    transfers = []
 
     async def produce():
         for beat in raw:
@@ -99,6 +101,7 @@ async def sustains_full_width_stream_without_structural_bubbles(dut):
             beat = await tb.get()
             assert beat.pack() == expected_beat.pack()
             completed += 1
+            transfers.append(get_sim_time(unit="ns"))
 
     producer = cocotb.start_soon(produce())
     consumer = cocotb.start_soon(consume())
@@ -109,3 +112,33 @@ async def sustains_full_width_stream_without_structural_bubbles(dut):
     await producer
     await consumer
     assert completed == 16
+    assert all(b - a == 2 for a, b in zip(transfers, transfers[1:])), transfers
+
+
+@cocotb.test(timeout_time=200_000, timeout_unit="ns")
+async def masks_dirty_lanes_across_all_offsets_and_stalls(dut):
+    tb = TB(dut)
+    await tb.reset()
+    raw, expected = [], []
+    for lane in range(128):
+        fragments = [(lane, 128 - lane), (0, 128), (127, 1)]
+        payload = bytes((17 * i + lane) & 255 for i in range(257 - lane))
+        raw.extend(raw_payload_beats(lane, payload, fragments))
+        expected.extend(message_beats(payload, lane))
+
+    async def produce():
+        for beat in raw:
+            # Garbage in every invalid lane must not leak into the next fragment.
+            mask = sum(255 << (8 * i) for i in range(128) if not (int(beat.keep) >> i & 1))
+            await tb.put(DmaPayloadBeat.unpack(beat.pack() | (mask << 130)))
+
+    producer = cocotb.start_soon(produce())
+    for i, want in enumerate(expected):
+        if i % 11 == 0:
+            for _ in range(17):
+                await RisingEdge(tb.clock)
+        assert (await tb.get()).pack() == want.pack(), i
+    await producer
+    for _ in range(12):
+        await RisingEdge(tb.clock)
+        assert not await tb.output.not_empty()

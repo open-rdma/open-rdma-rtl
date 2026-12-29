@@ -22,7 +22,7 @@ async def qp_reconfiguration_waits_for_stalled_reservations(dut):
     await configure(cfg_req, cfg_resp,
                     QpCfgReq(index=0, entry=QpEntry(valid=1, pmtu=0, initialPsn=0xFFFFF8)).pack(), dut.CLK)
     for _ in range(4):
-        await req.enq(1024)
+        await req.enq(1024 << 1)
     for _ in range(16):
         await RisingEdge(dut.CLK)
     await cfg_req.enq(QpCfgReq(index=0, entry=QpEntry(valid=1, pmtu=4, initialPsn=123)).pack())
@@ -32,10 +32,10 @@ async def qp_reconfiguration_waits_for_stalled_reservations(dut):
     psn = 0xFFFFF8
     for _ in range(4):
         actual = await pipe_get(resp, dut.CLK)
-        expected = (psn << 17) | 5
+        expected = (psn << 18) | 5
         assert actual == expected, f"expected={expected:x}, actual={actual:x}"
         psn = (psn + 5) & 0xFFFFFF
     assert await pipe_get(cfg_resp, dut.CLK) == 1
     await req.enq(1024)
-    expected = (4 << 41) | (123 << 17) | 1
+    expected = (4 << 42) | (123 << 18) | 1
     assert await pipe_get(resp, dut.CLK) == expected

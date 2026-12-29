@@ -1,0 +1,50 @@
+{
+  "generator": "derive_qp.py",
+  "generator_sha256": "a87ec424a91a8f43653a5d6d9944f3de31cffe2758a1596df14e5967a28a0745",
+  "production_sha256": {
+    "DoorbellIngress.bsv": "275857b73af7ba6b43eb9f3a4c74da977649c03dd0bff7c3f5b3e4145a6d0fbc",
+    "TxMvp.bsv": "38caae181168d95a4506850c6c9844c0f31cc83c56193d9f7b058051760c5c84",
+    "TxMvpTypes.bsv": "25ee67c7c8f74eb27dae3553211b3036b1ecd505bf315b88de53582eeeb3c7e5",
+    "TxPacketCountPipeline.bsv": "37cd87ad291153809e519a70f4dedcbf0c643e4afd6af6bd2990b7638ebcce1f",
+    "TxTables.bsv": "b95503eb12545ecfe4bf46adf0043bff9dc1a664cf08d3d618c6c02a2d5cd6aa"
+  },
+  "scope": "M0 QP count with coordinated table/address/assertion changes; QpCfgReq.index remains two bits for wire compatibility",
+  "variants": {
+    "1": {
+      "index_bits": 1,
+      "qp_count": 1,
+      "source_sha256": {
+        "DoorbellIngress.bsv": "73ca8602769a464dd3086bc69d11b0a7f8371976fcb383e0f123f07e0096979e",
+        "TxMvp.bsv": "198a04a7a070a10a59879e8cfa8db8fb50bf37393eb6a8eadc0d32bdf1a3ff80",
+        "TxMvpTypes.bsv": "611fb683800102a2f26e2f26a77ef89a5225225fe0d7139e2f6538c5890e9dd8",
+        "TxPacketCountPipeline.bsv": "79d89388a3f0c685ddc99239048e9b44ee48b0168a33219403480404a3c62714",
+        "TxTables.bsv": "aa56eb9ee4af3277abaa19b1b7af8360cdaf16c7566601e4abeca3db772e3720"
+      },
+      "valid_address_bytes": 8
+    },
+    "2": {
+      "index_bits": 1,
+      "qp_count": 2,
+      "source_sha256": {
+        "DoorbellIngress.bsv": "0553fdae96f4219fa69ed537b2cb219382d7f8c8a81af23f98e89a544db45343",
+        "TxMvp.bsv": "a77490f7d1c00fb5e1f940a60c7f83af7244219d1849db47e4fe7275e8561661",
+        "TxMvpTypes.bsv": "38d1b9eb274651ec079922b1e3ce046929a6f21cd7c2b434a1e1bfaf744c7dce",
+        "TxPacketCountPipeline.bsv": "9d7f36ee8106266594b571bfce2e6666649c0af8df3b08fe61459fcb80d4d828",
+        "TxTables.bsv": "1196b085986a2f4a4a53d82d04fc3c9ab483728758142288d92163beb12e1430"
+      },
+      "valid_address_bytes": 16
+    },
+    "4": {
+      "index_bits": 2,
+      "qp_count": 4,
+      "source_sha256": {
+        "DoorbellIngress.bsv": "275857b73af7ba6b43eb9f3a4c74da977649c03dd0bff7c3f5b3e4145a6d0fbc",
+        "TxMvp.bsv": "38caae181168d95a4506850c6c9844c0f31cc83c56193d9f7b058051760c5c84",
+        "TxMvpTypes.bsv": "25ee67c7c8f74eb27dae3553211b3036b1ecd505bf315b88de53582eeeb3c7e5",
+        "TxPacketCountPipeline.bsv": "37cd87ad291153809e519a70f4dedcbf0c643e4afd6af6bd2990b7638ebcce1f",
+        "TxTables.bsv": "02b6a4621fc68b8184cbf6543d4073a49530f6a4e8561b98a7c40ba2f9b9b9a3"
+      },
+      "valid_address_bytes": 32
+    }
+  }
+}

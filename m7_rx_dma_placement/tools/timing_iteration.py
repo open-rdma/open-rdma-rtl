@@ -215,7 +215,7 @@ def main() -> int:
                            (args.bsc, "-v")):
             execute(f"version-{Path(tool).name}", [tool, flag])
         for simulator in ("verilator", "icarus"):
-            for target, expected in (("default", 10), ("quartus", 2)):
+            for target, expected in (("default", 26), ("quartus", 2)):
                 name = f"test-{target}-{simulator}"
                 build = "build" if target == "default" else "build/diagnostic"
                 xml = MODULE / f"{build}/cocotb/{simulator}/results-{target}-short.xml"
@@ -235,7 +235,7 @@ def main() -> int:
                 xml.unlink()
             execute(name, ["make", "test-benchmark-rtl" if core else "test-exported-rtl", f"SIM={simulator}",
                            f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
-            verdict["tests"][name] = verify_xml(xml, 10 if core else 2)
+            verdict["tests"][name] = verify_xml(xml, 26 if core else 2)
             shutil.copy2(xml, run / f"{name}.xml")
         if core:
             for simulator in ("verilator", "icarus"):

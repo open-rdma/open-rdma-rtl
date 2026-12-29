@@ -32,12 +32,17 @@ interface M0MessageAdapterIfc;
     interface PipeIn#(TxMvpTypes::TxDmaReadRequest) requestIn;
     interface PipeOut#(DmaChunkReq) chunkOut;
     interface PipeOut#(MessageContext) contextOut;
+    method Action configureMrMetadata(TxEvProfileId evProfile,
+                                     Bit#(16) msnBase, Bit#(16) step);
 endinterface
 
 module mkM0MessageAdapter(M0MessageAdapterIfc);
     FIFOF#(TxMvpTypes::TxDmaReadRequest) requestQ <- mkSizedFIFOF(2);
     FIFOF#(DmaChunkReq) chunkQ <- mkSizedFIFOF(2);
     FIFOF#(MessageContext) contextQ <- mkSizedFIFOF(2);
+    Reg#(TxMsn) nextMsn <- mkReg(0);
+    Reg#(TxEvProfileId) configuredEvProfile <- mkReg(0);
+    Reg#(Bit#(16)) msnStep <- mkReg(1);
 
     function DmaChunkReq chunkOf(TxMvpTypes::TxDmaReadRequest req);
         return DmaChunkReq {
@@ -58,8 +63,10 @@ module mkM0MessageAdapter(M0MessageAdapterIfc);
 
         dynamicAssert(req.messageLength != 0, "M0CHAIN_ZERO_MESSAGE_LENGTH");
         dynamicAssert(req.pmtu <= 4, "M0CHAIN_INVALID_PMTU");
+        TxWireProfile requestProfile = req.mrcProfile
+            ? WIRE_MRC_IPV4_ECMP_NO_ICRC : WIRE_LEGACY_PRIVATE;
         dynamicAssert(zeroExtend(req.psnCount) ==
-                packetCountForMessage(req.messageLength, req.pmtu),
+                packetCountForProfile(req.messageLength, req.pmtu, requestProfile),
             "M0CHAIN_PSN_COUNT_MISMATCH");
 
         chunkQ.enq(chunkOf(req));
@@ -75,11 +82,13 @@ module mkM0MessageAdapter(M0MessageAdapterIfc);
             remoteAddr: req.remoteAddr,
             remoteKey: req.remoteKey,
             len: req.messageLength,
-            wireProfile: WIRE_LEGACY_PRIVATE,
-            evProfileId: 0,
-            mrcMsn: 0,
-            mrcMsnValid: 0
+            wireProfile: requestProfile,
+            evProfileId: configuredEvProfile,
+            mrcMsn: nextMsn,
+            mrcMsnValid: pack(requestProfile == WIRE_MRC_IPV4_ECMP_NO_ICRC)
         });
+        if (requestProfile == WIRE_MRC_IPV4_ECMP_NO_ICRC)
+            nextMsn <= nextMsn + msnStep;
         requestQ.deq;
     endrule
 
@@ -94,6 +103,14 @@ module mkM0MessageAdapter(M0MessageAdapterIfc);
     interface requestIn = toPipeIn(requestQ);
     interface chunkOut = toPipeOut(chunkQ);
     interface contextOut = toPipeOut(contextQ);
+    method Action configureMrMetadata(TxEvProfileId evProfile,
+                                     Bit#(16) msnBase, Bit#(16) step);
+        // MSN/EV metadata has its own configuration contract. Changing the
+        // wire profile must not reset this sequence or reclassify admitted work.
+        configuredEvProfile <= evProfile;
+        nextMsn <= msnBase;
+        msnStep <= step;
+    endmethod
 endmodule
 
 endpackage

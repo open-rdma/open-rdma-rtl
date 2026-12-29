@@ -79,7 +79,9 @@ class RuntimeTest(unittest.TestCase):
         self.rt.now_ns += TIMEOUT_NS
         req = self.rt.service()[0]
         result = dict(host_session_id=0x1234, nic_session_id=0x0BAD,
-                      retry_request_id=req["retry_request_id"], status=4)
+                      retry_request_id=req["retry_request_id"], status=4,
+                      qpn=req["qpn"], qp_epoch=req["qp_epoch"], psn=req["psn"],
+                      report_generation=req["report_generation"], result_sequence=0)
         self.rt.on_result(result)
         pending = next(iter(self.rt.pending.values()))
         self.assertEqual(pending.attempt, 1)

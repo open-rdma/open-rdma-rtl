@@ -71,8 +71,8 @@ def timing_sdc(target_mhz: float = 400) -> str:
     return text
 
 
-def inspect_design_assistant(project: Path, target_mhz: float = 400) -> dict:
-    revision = revision_name(target_mhz)
+def inspect_design_assistant(project: Path, target_mhz: float = 400, *, fullchain=False) -> dict:
+    revision = ("full_chain_200mhz" if fullchain else revision_name(target_mhz))
     output = project / "output_files"
     text = (output / f"{revision}.tq.drc.signoff.rpt").read_text()
     rules = {}
@@ -120,8 +120,10 @@ def inspect_design_assistant(project: Path, target_mhz: float = 400) -> dict:
 
 
 def inspect_reports(project: Path, target_mhz: float = 400,
-                    setup_margin_goal_ns: float = 0) -> dict:
-    revision = revision_name(target_mhz)
+                    setup_margin_goal_ns: float = 0, *, fullchain=False) -> dict:
+    if fullchain and target_mhz != 200:
+        raise ValueError("Full chain requires 5 ns")
+    revision = "full_chain_200mhz" if fullchain else revision_name(target_mhz)
     if not math.isfinite(setup_margin_goal_ns) or setup_margin_goal_ns < 0:
         raise ValueError("Setup margin goal must be finite and nonnegative")
     sdc = (project / f"{revision}.sdc").read_text()
@@ -178,9 +180,12 @@ def inspect_reports(project: Path, target_mhz: float = 400,
     problems.extend(f"Unconstrained {name}: setup={setup}, hold={hold}" for name, setup, hold in ucp if int(setup) or int(hold))
     with (reports / "registers.tsv").open() as stream:
         inventory = {row["group"]: int(row["registers"]) for row in csv.DictReader(stream, delimiter="\t")}
-    if not {"all_internal", "core_internal", "m0", "m1", "m2", "m3", "boundary"} <= inventory.keys():
+    required = {f"m{i}" for i in range(12 if fullchain else 4)} | {"boundary"}
+    if fullchain:
+        required.update({"compactor", "replay"})
+    if not required.union({"all_internal", "core_internal"}) <= inventory.keys():
         raise RuntimeError("Incomplete production register inventory")
-    if any(inventory[name] <= 0 for name in ("m0", "m1", "m2", "m3", "boundary")):
+    if any(inventory[name] <= 0 for name in required):
         raise RuntimeError("A production module has no retained registers")
     if inventory["all_internal"] <= inventory["core_internal"]:
         raise RuntimeError("Registered external boundary is missing")
@@ -188,7 +193,7 @@ def inspect_reports(project: Path, target_mhz: float = 400,
     if "Fitter Status : Successful" not in fit_summary:
         raise RuntimeError("Fitter did not complete")
     timing_passed = not problems
-    design_assistant = inspect_design_assistant(project, target_mhz)
+    design_assistant = inspect_design_assistant(project, target_mhz, fullchain=fullchain)
     problems.extend(design_assistant["problems"])
     worst_setup = min(float(r["slack_ns"]) for r in rows if r["check"] == "setup")
     worst_hold = min(float(r["slack_ns"]) for r in rows if r["check"] == "hold")
@@ -269,11 +274,11 @@ def main() -> int:
         # well as the full-chain integration tests below.
         for number, target, count, build in ((0, "default", 11, "build"),
                                              (0, "decoder", 2, "build/decoder"),
-                                             (0, "doorbell", 1, "build/doorbell"),
+                                             (0, "doorbell", 2, "build/doorbell"),
                                              (1, "dma", 14, "build/dma"),
-                                             (1, "compactor", 2, "build/compactor"),
+                                             (1, "compactor", 3, "build/compactor"),
                                              (2, "default", 9, "build"),
-                                             (3, "default", 21, "build")):
+                                             (3, "default", 25, "build")):
             directory = module_dirs()[number]
             command = ["make", "-C", str(directory), "run", "SIM=icarus", "SUITE=short",
                        f"SIM_TARGET={target}", f"PYTHON={sys.executable}", f"BSC={args.bsc}"]
@@ -310,7 +315,8 @@ def main() -> int:
             env["SIM"] = simulator
             execute(f"test-integration-{simulator}", ["make", "test", f"SIM={simulator}",
                     f"PYTHON={sys.executable}", f"BSC={args.bsc}"])
-            for target, count in (("integration", 5), ("m0chain", 7), ("m0doorbellchain", 1)):
+            for target, count in (("integration", 5), ("m0chain", 7), ("m0doorbellchain", 1),
+                                  ("m0mrcchain", 1), ("m0mrc64chain", 8)):
                 xml = MODULE / f"build/{target}/cocotb/{simulator}/results-{target}-short.xml"
                 verdict["tests"][f"{target}-{simulator}"] = verify_xml(xml, count)
                 shutil.copy2(xml, run / f"test-{target}-{simulator}.xml")

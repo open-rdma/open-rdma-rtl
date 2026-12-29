@@ -1,0 +1,4 @@
+#!/bin/sh
+# Build-only Python 3.13 helper for Verilator's generated Makefiles.
+# -E ignores PYTHONPATH injected by cocotb for the Python 3.10 simulator.
+exec /home/ziheng/.local/opt/rdma-sim/bin/python3.13 -E "$@"

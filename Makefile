@@ -12,6 +12,7 @@ ALL_MODULES := $(TX_MODULES) $(RX_MODULES) $(RETX_MODULES)
 ALL_INTEGRATIONS := $(TX_INTEGRATION_DIR) $(RX_INTEGRATION_DIR) $(RETX_INTEGRATION_DIR) $(E2E_INTEGRATION_DIR)
 
 .PHONY: preflight generate-retx test test-all test-long test-negative \
+	experiment-preflight experiment-index experiment-status experiment-checker-tests \
 	compile-rx verilog-rx test-rx test-rx-long production-rx-verilog \
 	test-retx-contract test-retx-units test-retx-integration test-retx \
 	test-retx-all test-e2e clean-rx clean-retx clean
@@ -20,6 +21,23 @@ preflight:
 	FLOW_ROOT=$(FLOW_ROOT) RETX_GENERATED_DIR=$(RETX_GENERATED_DIR) \
 		PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
 		$(PYTHON) shared/tools/preflight.py
+
+# E5 evidence tooling uses the same canonical shared Python package as RTL tests.
+experiment-preflight: preflight
+	PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
+		$(PYTHON) shared/tools/check_imports.py
+
+experiment-index:
+	PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
+		$(PYTHON) shared/tools/experiment.py index
+
+experiment-status:
+	PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
+		$(PYTHON) shared/tools/acceptance_inventory.py --json results/experiments/acceptance-inventory.json
+
+experiment-checker-tests:
+	PYTHONPATH="$(FLOW_PYTHONPATH)$${PYTHONPATH:+:$${PYTHONPATH}}" \
+		$(PYTHON) -m unittest discover -s shared/tools/tests -v
 
 generate-retx:
 	$(MAKE) -C $(RETX_CONTRACT_DIR) generate PYTHON=$(PYTHON)
@@ -58,6 +76,7 @@ test-long: preflight
 
 test-negative: preflight
 	$(MAKE) -C $(M0_DIR) test-negative TARGET=decoder SIM=icarus PYTHON=$(PYTHON) BSC=$(BSC)
+	$(MAKE) -C $(M0_DIR) test-token-negative TARGET=doorbell SIM=icarus PYTHON=$(PYTHON) BSC=$(BSC)
 	$(MAKE) -C $(M1_DIR) test-negative TARGET=dma SIM=icarus PYTHON=$(PYTHON) BSC=$(BSC)
 	$(MAKE) -C $(TX_INTEGRATION_DIR) test-negative TARGET=integration SIM=icarus PYTHON=$(PYTHON) BSC=$(BSC)
 

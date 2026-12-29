@@ -1,8 +1,16 @@
-# M6：400 MHz 时序优化与 Quartus 独立验证
+# M6：RX RQ Bitmap、时序优化与 Quartus 独立验证
 
 ## 范围与结论边界
 
 本模块仍实现 4 lane、4 QP、16-bit receive window，生产接口 `RxRqBitmapManagerIfc` 不变；新增的 `mkRxRqQuartusTop` 只用于独立综合和窄口功能测试，不替代 M5→M6→M7 的生产连接。
+
+### 2026-12-22 本地实验 MRC 接收语义
+
+M6 现在直接按每个 `RxParsedPacket.opcode` 识别本地实验 `WIRE_MRC_IPV4_ECMP_NO_ICRC` 的 normal-Write 子集：FIRST/MIDDLE/LAST/ONLY 为 C6/C7/C8/CA。识别只作用于当前包，不记录 QP 级或全局 wire profile；另一个 QP 或另一包仍使用原 legacy FIRST=PMTU−28、CONT=PMTU−12 及 `ceil((len+15)/CONT)` 规则。legacy 的包数除法、offset、fast path 和小消息边界均保留。
+
+MRC FIRST 与 CONT 的 payload 上限均为完整 `txPmtuBytes(pmtu)`，offset 为 `packetIndex * PMTU`，非零长度的包数严格为 `1 + floor((len-1)/PMTU)`。零长度在计算 `len-1` 前由既有 guard 拦下；非法 PMTU 不会进入零除数或位移回绕路径。M5 已给出 74-byte FIRST header、54-byte CONT header 及 first/last/messageBytes 等解析字段，M6 不重复解析 raw header。
+
+段校验增加 opcode 与 first/last 位置的一致性检查，并禁止 legacy continuation 借用 MRC 的完整 PMTU 容量。CRC/ICRC 仍未实现，M6 也不验证 payload 内容。该改动未重跑 Quartus post-fit STA；下文 2026-11-30 的 400 MHz 结果仅对当时的 RTL/约束有效，不能作为当前 MRC 改动的时序签核。
 
 实际验证器件为 **Agilex 7 / AGIB027R29A1E2VC**，工具为 Quartus Prime Pro 25.1。BSV 编译、Verilog 仿真和 Analysis & Synthesis 均不能替代完整布局布线后的 TimeQuest。virtual pin 工程不是板级引脚、I/O 或复位签核。
 
@@ -87,7 +95,7 @@ make -C m6_rx_rq_bitmap test-long SIM=icarus PYTHON="$PY"
 make -C m6_rx_rq_bitmap test-quartus SIM=icarus PYTHON="$PY"
 ```
 
-新增用例覆盖 PMTU 0–4 容量边界、最大 25-bit 消息的 18-bit packetCount、PSN wrap、16-bit bitmap 全 1、四 QP 交织、真正满 feedback FIFO 后的原子停顿/恢复、宽地址 carry/borrow 与 2^64 exclusive limit、unknown/nonunique QPN，以及除法进行中 reset。窄口还验证四 lane、所有输出类别、稳定快照、半帧命令 reset 和 BUSY 后排空恢复。
+新增用例覆盖 PMTU 0–4 容量边界、最大 25-bit 消息的 18-bit packetCount、PSN wrap、16-bit bitmap 全 1、四 QP 交织、真正满 feedback FIFO 后的原子停顿/恢复、宽地址 carry/borrow 与 2^64 exclusive limit、unknown/nonunique QPN，以及除法进行中 reset。MRC 回归还覆盖 QP7/PSN FFFFFE,FFFFFF,0 的 513-byte `[256,256,1]` 乱序跨 lane admit、全部 PMTU 的精确包数边界、零长度 guard、错误 payload/address/rkey/messageBytes/opcode 拒绝，以及 MRC 不放松另一 QP 的 legacy 校验。窄口还验证四 lane、所有输出类别、稳定快照、半帧命令 reset 和 BUSY 后排空恢复。
 
 模块 Makefile 额外检查 cocotb XML：即使当前 runner 在 case 失败时返回零退出码，`test*` 仍会失败。没有新增 M6 `test-negative` target；错误输入场景在普通测试内。
 

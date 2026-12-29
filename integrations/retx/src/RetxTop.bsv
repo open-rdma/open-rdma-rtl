@@ -32,7 +32,12 @@ interface RetxTopIfc;
     interface PipeOut#(RetxM3DescHw) m3DescOut;
     interface PipeOut#(RetxM3BeatHw) m3BeatOut;
     interface PipeOut#(RetxRetryResultHw) resultOut;
+    interface PipeOut#(Bit#(32)) retryDoneOut;
     interface PipeOut#(RetxRecordTerminateHw) releaseOut;
+    interface PipeOut#(Tuple2#(Bit#(32), Bit#(13))) replayAllocateOut;
+    interface PipeOut#(Bit#(32)) replayRetireOut;
+    interface PipeIn#(Bit#(32)) replayRetiredIn;
+    method Bool resetComplete(Bit#(24) qpn);
 endinterface
 
 (* synthesize *)
@@ -48,6 +53,18 @@ module mkRetxTop(RetxTopIfc);
     mkConnection(toPipeOut(snapshotHeaderBridge), report.snapshotIn);
     mkConnection(state.snapshotEntryOut, toPipeIn(snapshotEntryBridge));
     mkConnection(toPipeOut(snapshotEntryBridge), report.entryIn);
+
+    // One source dequeue feeds both M9 and the external observation tap.  The
+    // tap must not steal lease-done events from the state manager.
+    FIFOF#(Bit#(32)) retryDoneMirror <- mkSizedFIFOF(4);
+    rule tapRetryDone ((retry.retryDoneOut.notEmpty == 1) && (state.retryDoneIn.notFull == 1)
+                       && retryDoneMirror.notFull);
+        let handle = retry.retryDoneOut.first;
+        retry.retryDoneOut.deq;
+        state.retryDoneIn.enq(handle);
+        retryDoneMirror.enq(handle);
+    endrule
+
     mkConnection(retry.admissionReqOut, state.admissionReqIn);
     mkConnection(state.admissionGrantOut, retry.admissionGrantIn);
 
@@ -76,7 +93,12 @@ module mkRetxTop(RetxTopIfc);
     interface m3DescOut = retry.m3DescOut;
     interface m3BeatOut = retry.m3BeatOut;
     interface resultOut = retry.resultOut;
+    interface retryDoneOut = toPipeOut(retryDoneMirror);
     interface releaseOut = state.releaseOut;
+    interface replayAllocateOut = state.replayAllocateOut;
+    interface replayRetireOut = state.replayRetireOut;
+    interface replayRetiredIn = state.replayRetiredIn;
+    method Bool resetComplete(Bit#(24) qpn) = state.resetComplete(qpn);
 endmodule
 
 endpackage

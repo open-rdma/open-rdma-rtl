@@ -33,6 +33,12 @@ Integer rxUdpDestinationPortOffset = 36;
 Integer rxUdpLengthOffset = 38;
 Integer rxUdpChecksumOffset = 40;
 Integer rxBthReservedByteOffset = 43;
+Integer rxBthPadOffset = 43;
+Integer rxMrcMessageBytesOffset = 70;
+Integer rxMrcRkeyOffset = 66;
+Integer rxMrcRemoteAddressOffset = 58;
+Integer rxMrcBthReservedWordOffset = 44;
+Integer rxMrcMethReservedOffset = 54;
 Integer rxRkeyOffset = 54;
 Integer rxAethOffset = 54;
 Integer rxRethReservedWordOffset = 44;
@@ -41,12 +47,20 @@ Integer rxRethReservedTailOffset = 53;
 Integer rxRemoteAddressOffset = 58;
 Integer rxMessageBytesOffset = 66;
 Integer rxFirstHeaderBytes = 70;
+// MRC carries BTH+METH+RETH on first packets too: 74 bytes including Ethernet.
+Integer rxMrcFirstHeaderBytes = 74;
 Integer rxContinuationHeaderBytes = 54;
+Integer rxMrcContinuationHeaderBytes = 54;
 Integer rxAckLogicalBytes = 58;
 Integer rxMinimumIpv4PacketBytes = 40;
 Integer rxMinimumEthernetFrameBytes = 60;
 Integer rxMaxLogicalFrameBytes = 4138;
+// Full local MRC PMTU frame: Ethernet+IPv4+UDP+BTH+METH+RETH (74 bytes),
+// 4096 payload bytes, and at most three BTH pad bytes (zero at this PMTU).
+Integer rxMaxMrcFrameBytes = 4173;
 Integer rxMaxWritePayloadBytes = 4084;
+// Experimental WIRE_MRC_IPV4_ECMP_NO_ICRC uses the full PMTU for data.
+Integer rxMaxMrcPayloadBytes = 4096;
 Integer rxBitsPerByte = 8;
 
 Bit#(8) rxAckOpcode = 8'h11;
@@ -61,9 +75,35 @@ Bit#(16) rxRethReservedWord = 16'hffff;
 Bit#(32) rxMaxMessageBytes = 32'h01000000;
 Bit#(7) rxFirstHeaderLength = fromInteger(rxFirstHeaderBytes);
 Bit#(7) rxContinuationHeaderLength = fromInteger(rxContinuationHeaderBytes);
+// MRC BTH layout: opcode, pad/version, reserved16, ACK/retransmit, QPN, PSN.
+// These differ from the legacy reserved-byte/PSN layout.
+Integer rxMrcQpnWithinBthOffset = 5;
+Integer rxMrcPsnWithinBthOffset = 9;
+Bit#(7) rxMrcFirstHeaderLength = fromInteger(rxMrcFirstHeaderBytes);
+Bit#(7) rxMrcContinuationHeaderLength = fromInteger(rxMrcContinuationHeaderBytes);
 Bit#(17) rxMaxLogicalFrameLength = fromInteger(rxMaxLogicalFrameBytes);
+Bit#(17) rxMaxMrcFrameLength = fromInteger(rxMaxMrcFrameBytes);
 Bit#(17) rxAckLogicalLength = fromInteger(rxAckLogicalBytes);
 Bit#(16) rxMinimumIpv4PacketLength = fromInteger(rxMinimumIpv4PacketBytes);
+Bit#(13) rxMaxMrcPayloadLength = fromInteger(rxMaxMrcPayloadBytes);
+
+function Bit#(8) rxHeaderByteAt(RxBufferedFrame frame, Bit#(17) offset);
+    if (offset < 32)
+        return truncate(frame.header0 >> {27'd0, offset[4:0], 3'b000});
+    else if (offset < 64)
+        return truncate(frame.header1 >> {27'd0, (offset - 32)[4:0], 3'b000});
+    else
+        return truncate(frame.header2 >> {27'd0, (offset - 64)[4:0], 3'b000});
+endfunction
+
+function Bit#(2) mrcPadBytesForPayload(Bit#(13) payloadBytes);
+    case (payloadBytes[1:0])
+        2'd0: return 0;
+        2'd1: return 3;
+        2'd2: return 2;
+        default: return 1;
+    endcase
+endfunction
 Bit#(13) rxMaxPayloadLength = fromInteger(rxMaxWritePayloadBytes);
 
 // 定义解码结果的种类
@@ -102,8 +142,10 @@ typedef struct {
     Bool paddingZero;
     Bit#(16) ipBytes;
     Bit#(16) udpBytes;
-    Bit#(13) frameBytes;
+    Bool mrcProfile;
+    Bit#(2) mrcPadBytes;
     Bit#(17) logicalBytes;
+    Bit#(13) frameBytes;
     Vector#(5, Bit#(17)) pairs;
 } RxHeaderStage deriving(Bits, Eq, FShow);
 
@@ -180,17 +222,37 @@ module mkRxFrameDecoder(RxFrameDecoderIfc);
     rule extractHeader;
         let frame = inQ.first;
         let op = rxHeaderByte(frame, rxOpOffset);
-        let qpn = rxHeaderBE24(frame, rxQpnOffset);
-        let psn = rxHeaderBE24(frame, rxPsnOffset);
+        Bool mrcProfile = op == zeroExtend(pack(OP_MRC_WRITE_FIRST))
+            || op == zeroExtend(pack(OP_MRC_WRITE_MIDDLE))
+            || op == zeroExtend(pack(OP_MRC_WRITE_LAST))
+            || op == zeroExtend(pack(OP_MRC_WRITE_ONLY));
+        let qpn = mrcProfile
+            ? rxHeaderBE24(frame, rxRoceBaseOffset + rxMrcQpnWithinBthOffset)
+            : rxHeaderBE24(frame, rxQpnOffset);
+        let psn = mrcProfile
+            ? rxHeaderBE24(frame, rxRoceBaseOffset + rxMrcPsnWithinBthOffset)
+            : rxHeaderBE24(frame, rxPsnOffset);
         let ecn = rxHeaderByte(frame, rxIpEcnOffset)[1:0];
-        Bool first = op == zeroExtend(pack(OP_WRITE_FIRST))
-            || op == zeroExtend(pack(OP_WRITE_ONLY));
-        Bool last = op == zeroExtend(pack(OP_WRITE_LAST))
-            || op == zeroExtend(pack(OP_WRITE_ONLY));
-        Bit#(7) headerBytes = first ? rxFirstHeaderLength : rxContinuationHeaderLength;
+        Bool first = mrcProfile
+            ? (op == zeroExtend(pack(OP_MRC_WRITE_FIRST))
+               || op == zeroExtend(pack(OP_MRC_WRITE_ONLY)))
+            : (op == zeroExtend(pack(OP_WRITE_FIRST))
+               || op == zeroExtend(pack(OP_WRITE_ONLY)));
+        Bool last = mrcProfile
+            ? (op == zeroExtend(pack(OP_MRC_WRITE_LAST))
+               || op == zeroExtend(pack(OP_MRC_WRITE_ONLY)))
+            : (op == zeroExtend(pack(OP_WRITE_LAST))
+               || op == zeroExtend(pack(OP_WRITE_ONLY)));
+        // The local TX profile emits BTH+METH+RETH for all MRC opcodes; only
+        // FIRST/ONLY carry meaningful RETH, but MIDDLE/LAST retain 74 bytes.
+        Bit#(7) headerBytes = mrcProfile
+            ? rxMrcFirstHeaderLength
+            : (first ? rxFirstHeaderLength : rxContinuationHeaderLength);
         Bit#(16) ipBytes = rxHeaderBE16(frame, rxIpTotalLengthOffset);
         Bit#(17) logicalWide = zeroExtend(ipBytes)
             + fromInteger(rxEthernetHeaderBytes);
+        // MRC's BTH pad count follows the data and must be stripped before DMA.
+        Bit#(2) mrcPadBytes = rxHeaderByte(frame, rxBthPadOffset)[5:4];
         Bool paddingZero = True;
         for (Integer i = rxContinuationHeaderBytes;
                 i < rxMinimumEthernetFrameBytes; i = i + 1) begin
@@ -199,6 +261,46 @@ module mkRxFrameDecoder(RxFrameDecoderIfc);
                     && rxHeaderByte(frame, i) != 0)
                 paddingZero = False;
         end
+        // Legacy reserved fields are not present in the MRC BTH/METH/RETH.
+        // M5 only owns the first 96 header bytes. Check a declared trailing pad
+        // byte only when it is actually present in that snapshot; otherwise
+        // rxHeaderByteAt would alias unrelated header storage. Long-frame pad
+        // contents therefore remain a downstream payload-path responsibility.
+        Bool mrcPadZero = True;
+        if (mrcProfile) begin
+            Bit#(17) padStart = logicalWide - zeroExtend(mrcPadBytes);
+            Bool padInHeader = mrcPadBytes == 0
+                || (padStart >= fromInteger(rxContinuationHeaderBytes)
+                    && logicalWide <= 17'd96);
+            if (padInHeader) begin
+                case (mrcPadBytes)
+                    2'd1: mrcPadZero = rxHeaderByteAt(frame, logicalWide - 17'd1) == 0;
+                    2'd2: mrcPadZero = rxHeaderByteAt(frame, logicalWide - 17'd1) == 0
+                        && rxHeaderByteAt(frame, logicalWide - 17'd2) == 0;
+                    2'd3: mrcPadZero = rxHeaderByteAt(frame, logicalWide - 17'd1) == 0
+                        && rxHeaderByteAt(frame, logicalWide - 17'd2) == 0
+                        && rxHeaderByteAt(frame, logicalWide - 17'd3) == 0;
+                    default: mrcPadZero = True;
+                endcase
+            end
+        end
+        Bool reservedOk = mrcProfile
+            ? (rxHeaderByte(frame, rxMrcBthReservedWordOffset) == 8'hFF
+               && rxHeaderByte(frame, rxMrcBthReservedWordOffset + 1) == 8'hFF
+               && rxHeaderByte(frame, rxMrcMethReservedOffset) == 0
+               && rxHeaderByte(frame, rxMrcMethReservedOffset + 1) == 0)
+            : (rxHeaderByte(frame, rxBthReservedByteOffset) == 0
+               && rxHeaderBE16(frame, rxRethReservedWordOffset) == rxRethReservedWord
+               && rxHeaderByte(frame, rxRethReservedByteOffset) == 0
+               && rxHeaderByte(frame, rxRethReservedTailOffset) == 0);
+        Bool networkOk = mrcProfile
+            ? (rxHeaderBE32(frame, rxIpSourceOffset) == cfg.peerIp
+               && rxHeaderBE32(frame, rxIpDestinationOffset) != 0
+               && rxHeaderBE16(frame, rxUdpDestinationPortOffset)
+                    == rxUdpDestinationPort)
+            : (rxHeaderBE32(frame, rxIpSourceOffset) == cfg.peerIp
+               && rxHeaderBE32(frame, rxIpDestinationOffset) == cfg.localIp
+               && rxHeaderBE16(frame, rxUdpSourcePortOffset) == rxUdpSourcePort);
         Bool baseOk = frame.bytes >= fromInteger(rxContinuationHeaderBytes)
             && rxHeaderBE48(frame, rxDestinationMacOffset) == cfg.localMac
             && rxHeaderBE48(frame, rxSourceMacOffset) == cfg.peerMac
@@ -206,16 +308,21 @@ module mkRxFrameDecoder(RxFrameDecoderIfc);
             && rxHeaderByte(frame, rxIpv4VersionOffset) == rxIpv4VersionIhl
             && (rxHeaderBE16(frame, rxIpFlagsOffset) & rxIpv4FlagsMask) == 0
             && rxHeaderByte(frame, rxIpProtocolOffset) == rxUdpProtocol
-            && rxHeaderBE32(frame, rxIpSourceOffset) == cfg.peerIp
-            && rxHeaderBE32(frame, rxIpDestinationOffset) == cfg.localIp
-            && rxHeaderBE16(frame, rxUdpSourcePortOffset) == rxUdpSourcePort
-            && rxHeaderBE16(frame, rxUdpDestinationPortOffset) == rxUdpDestinationPort
+            && networkOk
             && rxHeaderBE16(frame, rxUdpChecksumOffset) == rxUdpZeroChecksum
-            && rxHeaderByte(frame, rxBthReservedByteOffset) == 0
-            && rxHeaderBE16(frame, rxRethReservedWordOffset) == rxRethReservedWord
-            && rxHeaderByte(frame, rxRethReservedByteOffset) == 0
-            && rxHeaderByte(frame, rxRethReservedTailOffset) == 0;
-        Bit#(32) messageBytes = rxHeaderBE32(frame, rxMessageBytesOffset);
+            && reservedOk && (!mrcProfile || mrcPadZero);
+        // Local MRC RETH order is ADDR/RKEY/MSGLEN; legacy is RKEY/ADDR/MSGLEN.
+        Bit#(32) messageBytes = mrcProfile && first
+            ? rxHeaderBE32(frame, rxMrcMessageBytesOffset)
+            : (first ? rxHeaderBE32(frame, rxMessageBytesOffset) : 0);
+        Bit#(64) remoteAddr = first
+            ? (mrcProfile ? rxHeaderBE64(frame, rxMrcRemoteAddressOffset)
+                          : rxHeaderBE64(frame, rxRemoteAddressOffset))
+            : 0;
+        Bit#(32) rkey = first
+            ? (mrcProfile ? rxHeaderBE32(frame, rxMrcRkeyOffset)
+                          : rxHeaderBE32(frame, rxRkeyOffset))
+            : 0;
         Vector#(5, Bit#(17)) pairs = newVector;
         for (Integer i = 0; i < 5; i = i + 1) begin
             Bit#(16) left = rxHeaderBE16(frame, rxEthernetHeaderBytes + 4 * i);
@@ -225,16 +332,18 @@ module mkRxFrameDecoder(RxFrameDecoderIfc);
         let packet = RxParsedPacket{payloadTag:frame.tag,
             lane:frame.tag.lane, qpn:qpn, psn:psn, opcode:op, ecn:ecn,
             payloadStart:headerBytes, payloadBytes:0,
-            remoteAddr:first ? rxHeaderBE64(frame, rxRemoteAddressOffset) : 0,
-            rkey:first ? rxHeaderBE32(frame, rxRkeyOffset) : 0,
+            remoteAddr:remoteAddr,
+            rkey:rkey,
             messageBytes:first ? truncate(messageBytes) : 0,
             first:first, last:last};
         headerQ.enq(RxHeaderStage{packet:packet,
             aeth:rxHeaderBE32(frame, rxAethOffset), baseOk:baseOk,
             messageOk:!first || (messageBytes != 0 && messageBytes <= rxMaxMessageBytes),
-            writeOp:first || last || op == zeroExtend(pack(OP_WRITE_MIDDLE)),
+            writeOp:mrcProfile || first || last
+                || op == zeroExtend(pack(OP_WRITE_MIDDLE)),
             ackOp:op == rxAckOpcode, paddingZero:paddingZero,
             ipBytes:ipBytes, udpBytes:rxHeaderBE16(frame, rxUdpLengthOffset),
+            mrcProfile:mrcProfile, mrcPadBytes:mrcPadBytes,
             frameBytes:frame.bytes, logicalBytes:logicalWide, pairs:pairs});
         inQ.deq;
     endrule
@@ -246,19 +355,33 @@ module mkRxFrameDecoder(RxFrameDecoderIfc);
         Bit#(13) logicalBytes = truncate(stage.logicalBytes);
         Bool headerFits = stage.logicalBytes >= zeroExtend(packet.payloadStart);
         Bit#(13) payloadBytes = headerFits
-            ? logicalBytes - zeroExtend(packet.payloadStart) : 0;
+            ? truncate(stage.logicalBytes - zeroExtend(packet.payloadStart)) : 0;
         packet.payloadBytes = payloadBytes;
-        Bool physicalOk = stage.logicalBytes == zeroExtend(stage.frameBytes)
-            || (stage.logicalBytes < fromInteger(rxMinimumEthernetFrameBytes)
-                && stage.frameBytes == fromInteger(rxMinimumEthernetFrameBytes)
-                && stage.paddingZero);
+        if (stage.mrcProfile)
+            packet.payloadBytes = payloadBytes >= zeroExtend(stage.mrcPadBytes)
+                ? payloadBytes - zeroExtend(stage.mrcPadBytes) : 0;
+        Bool mrcLengthOk = !stage.mrcProfile
+            || (stage.logicalBytes >= zeroExtend(packet.payloadStart)
+                && stage.mrcPadBytes == mrcPadBytesForPayload(
+                    payloadBytes >= zeroExtend(stage.mrcPadBytes)
+                        ? payloadBytes - zeroExtend(stage.mrcPadBytes) : 0));
+        Bool physicalOk = stage.mrcProfile
+            ? (stage.logicalBytes == zeroExtend(stage.frameBytes)
+               && stage.logicalBytes >= fromInteger(rxMrcFirstHeaderBytes))
+            : (stage.logicalBytes == zeroExtend(stage.frameBytes)
+               || (stage.logicalBytes < fromInteger(rxMinimumEthernetFrameBytes)
+                   && stage.frameBytes == fromInteger(rxMinimumEthernetFrameBytes)
+                   && stage.paddingZero));
         let candidate = RxDecodeCandidate{packet:packet, aeth:stage.aeth,
             envelope:stage.baseOk && physicalOk
                 && stage.ipBytes >= rxMinimumIpv4PacketLength
-                && stage.logicalBytes <= rxMaxLogicalFrameLength
+                && stage.logicalBytes <= (stage.mrcProfile ? rxMaxMrcFrameLength
+                                                          : rxMaxLogicalFrameLength)
                 && stage.udpBytes == stage.ipBytes - fromInteger(rxIpv4HeaderBytes),
-            validWrite:stage.writeOp && headerFits && payloadBytes != 0
-                && payloadBytes <= rxMaxPayloadLength && stage.messageOk,
+            validWrite:stage.writeOp && headerFits && packet.payloadBytes != 0
+                && packet.payloadBytes <= (stage.mrcProfile ? rxMaxMrcPayloadLength
+                                                            : rxMaxPayloadLength)
+                && stage.messageOk && mrcLengthOk,
             validAck:stage.ackOp && stage.logicalBytes == rxAckLogicalLength};
         groupQ.enq(RxGroupStage{candidate:candidate,
             quad03:zeroExtend(stage.pairs[0]) + zeroExtend(stage.pairs[1]),

@@ -111,7 +111,6 @@ module mkQpState(QpStateIfc);
 
     let packetCounts <- mkQpPacketCountPipeline;
     // Configuration cannot overtake an issued reservation, including requests
-    // stalled by output backpressure. Separate counters permit issue/commit
     // together; fewer than 256 requests can reside in this bounded pipeline.
     Reg#(Bit#(8)) issued <- mkReg(0);
     Reg#(Bit#(8)) committed <- mkReg(0);
@@ -125,7 +124,8 @@ module mkQpState(QpStateIfc);
         dynamicAssert(txPmtuIsValid(entry.pmtu), "TX MVP invalid PMTU");
         reserveReqQ.deq;
         packetCounts.request.enq(QpCountReq {
-            qpn: req.qpn, pmtu: entry.pmtu, len: req.len
+            qpn: req.qpn, pmtu: entry.pmtu, len: req.len,
+            mrcProfile: req.mrcProfile
         });
         issued <= issued + 1;
     endrule

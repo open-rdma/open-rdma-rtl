@@ -19,6 +19,7 @@ typedef struct {
     RxOrderedSeq orderedSeq;
     TxQpn qpn;
     TxPsn barrierPsn;
+    Bit#(64) barrierPosition;
     Bit#(64) dmaAddr;
     Bit#(32) value;
 } RxOrderedEntry deriving(Bits, Eq, FShow);
@@ -69,7 +70,8 @@ typedef struct {
     Bit#(64) physical;
 } RxOrderedAdmission deriving(Bits, Eq, FShow);
 
-typedef enum { ORDER_ADMISSION_IDLE, ORDER_ADMISSION_SELECTED, ORDER_ADMISSION_CHECKED }
+typedef enum { ORDER_ADMISSION_IDLE, ORDER_ADMISSION_SELECTED,
+    ORDER_ADMISSION_POSITIONED, ORDER_ADMISSION_CHECKED }
     RxOrderedAdmissionPhase deriving(Bits, Eq, FShow);
 
 // The sign of a modular 24-bit subtraction needs only the low-bit borrow.
@@ -81,6 +83,18 @@ function Bool rxOrderedPsnAtOrAfter(TxPsn watermark, TxPsn barrier);
     Bool borrow = watermark[22:16] < barrier[22:16]
         || (watermark[22:16] == barrier[22:16] && borrowMid);
     return (watermark[23] == barrier[23]) != borrow;
+endfunction
+
+// Resolve new barriers within the serial half-range around the watermark.
+// Keeping the extended position prevents queued flags from becoming "future"
+// again when DMA progress crosses the half-range or wraps the 24-bit PSN.
+function Bit#(64) rxOrderedPsnPosition(Bit#(40) epoch, TxPsn watermark, TxPsn barrier);
+    Bit#(40) resolved = epoch;
+    if (rxOrderedPsnAtOrAfter(barrier, watermark)) begin
+        if (barrier < watermark) resolved = epoch + 1;
+    end
+    else if (barrier > watermark) resolved = epoch - 1;
+    return {resolved, barrier};
 endfunction
 
 // 分段 carry：不让 64-bit 递增串接在动态 QP mux 后面。
@@ -128,9 +142,10 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
     Vector#(RxQpCount, Reg#(Bool)) cfgConfigured <- replicateM(mkReg(False));
     Vector#(RxQpCount, Reg#(RxQpConfig)) cfgs <- replicateM(mkRegU);
     Vector#(RxQpCount, Reg#(TxPsn)) dmaAck <- replicateM(mkReg(0));
+    Vector#(RxQpCount, Reg#(Bit#(40))) dmaAckEpoch <- replicateM(mkReg(1));
     Vector#(RxQpCount, Reg#(Bit#(64))) grantLimit <- replicateM(mkRegU);
     Vector#(RxQpCount, Reg#(Bool)) lastBarrierValid <- replicateM(mkReg(False));
-    Vector#(RxQpCount, Reg#(TxPsn)) lastBarrier <- replicateM(mkRegU);
+    Vector#(RxQpCount, Reg#(Bit#(64))) lastBarrier <- replicateM(mkRegU);
     Vector#(RxQpCount, FIFOF#(RxOrderedEntry)) orderedQ <- replicateM(mkSizedFIFOF(rxOrderedQueueDepth));
     FIFOF#(RxDmaRetire) retireQ <- mkSizedFIFOF(rxOrderedRetireQueueDepth);
     FIFOF#(RxOrderedFlagIngress) ingressQ <- mkSizedFIFOF(rxOrderedIngressQueueDepth);
@@ -162,7 +177,10 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
     FIFOF#(RxOrderedAdmission) admissionQ <- mkSizedFIFOF(2);
     Reg#(RxOrderedAdmissionPhase) admissionPhase <- mkReg(ORDER_ADMISSION_IDLE);
     Reg#(RxOrderedAdmission) pendingAdmission <- mkRegU;
-    Reg#(TxPsn) admissionBarrier <- mkRegU;
+    Reg#(Bit#(64)) admissionBarrier <- mkRegU;
+    Reg#(Bit#(40)) admissionEpoch <- mkRegU;
+    Reg#(TxPsn) admissionDmaAck <- mkRegU;
+    Reg#(Bit#(64)) admissionPosition <- mkRegU;
     Reg#(Bool) admissionBarrierValid <- mkRegU;
     Reg#(Bool) admissionOrdered <- mkRegU;
 
@@ -186,6 +204,8 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
         endrule
         rule updateDmaAck(updateAck.wget matches tagged Valid .retired
                 &&& retired.qp == fromInteger(i));
+            if (retired.ackPsnAfterMerge < dmaAck[i])
+                dmaAckEpoch[i] <= dmaAckEpoch[i] + 1;
             dmaAck[i] <= retired.ackPsnAfterMerge;
         endrule
     end
@@ -291,12 +311,21 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
         pendingAdmission <= value;
         admissionBarrier <= lastBarrier[value.qp];
         admissionBarrierValid <= lastBarrierValid[value.qp];
+        admissionEpoch <= dmaAckEpoch[value.qp];
+        admissionDmaAck <= dmaAck[value.qp];
         admissionPhase <= ORDER_ADMISSION_SELECTED;
     endrule
-    rule compareAdmissionBarrier(running && !failed
+    rule locateAdmissionBarrier(running && !failed
             && admissionPhase == ORDER_ADMISSION_SELECTED);
-        admissionOrdered <= !admissionBarrierValid
-            || rxOrderedPsnAtOrAfter(pendingAdmission.flag.barrierPsn, admissionBarrier);
+        admissionPosition <= rxOrderedPsnPosition(admissionEpoch,
+            admissionDmaAck, pendingAdmission.flag.barrierPsn);
+        admissionPhase <= ORDER_ADMISSION_POSITIONED;
+    endrule
+    rule compareAdmissionBarrier(running && !failed
+            && admissionPhase == ORDER_ADMISSION_POSITIONED);
+        TxPsn distance = pendingAdmission.flag.barrierPsn - admissionDmaAck;
+        admissionOrdered <= distance != 24'h800000
+            && (!admissionBarrierValid || admissionPosition >= admissionBarrier);
         admissionPhase <= ORDER_ADMISSION_CHECKED;
     endrule
 
@@ -324,8 +353,9 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
             admissionPhase <= ORDER_ADMISSION_IDLE;
             orderedQ[i].enq(RxOrderedEntry{orderedSeq:nextOrderedSeq,
                 qpn:checked.flag.qpn, barrierPsn:checked.flag.barrierPsn,
+                barrierPosition:admissionPosition,
                 dmaAddr:truncate(checked.physical), value:checked.flag.value});
-            lastBarrier[i] <= checked.flag.barrierPsn;
+            lastBarrier[i] <= admissionPosition;
             lastBarrierValid[i] <= True;
             nextOrderedSeq <= rxOrderedIncrement(nextOrderedSeq);
         endrule
@@ -341,7 +371,7 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
         rule selectEligibleFlag(running && !failed && !selectedValid
                 && !flagOutstanding && selectionCursor == fromInteger(i)
                 && orderedQ[i].notEmpty
-                && rxOrderedPsnAtOrAfter(dmaAck[i], orderedQ[i].first.barrierPsn));
+                && {dmaAckEpoch[i], dmaAck[i]} >= orderedQ[i].first.barrierPosition);
             selectedEntry <= orderedQ[i].first;
             selectedQp <= fromInteger(i);
             selectedNextGrant <= rxOrderedIncrement(grantLimit[i]);
@@ -356,7 +386,7 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
         rule skipBlockedQp(running && !failed && !selectedValid
                 && !flagOutstanding && selectionCursor == fromInteger(i)
                 && orderedQ[i].notEmpty
-                && !rxOrderedPsnAtOrAfter(dmaAck[i], orderedQ[i].first.barrierPsn));
+                && {dmaAckEpoch[i], dmaAck[i]} < orderedQ[i].first.barrierPosition);
             selectionCursor <= fromInteger((i + 1) % valueOf(RxQpCount));
         endrule
     end
@@ -390,6 +420,7 @@ module mkRxOrderedQueueManager(RxOrderedQueueManagerIfc);
         cfgs[index] <= cfg;
         cfgConfigured[index] <= True;
         dmaAck[index] <= cfg.initialPsn - 1;
+        dmaAckEpoch[index] <= 1;
         grantLimit[index] <= rxInitialOrderedGrantLimit;
         lastBarrierValid[index] <= False;
         lastBarrier[index] <= 0;

@@ -1,0 +1,185 @@
+--- a/m3_mrc_tx_scheduler/src/MrcTxScheduler.bsv
++++ b/m3_mrc_tx_scheduler/src/MrcTxScheduler.bsv
+@@ -47,7 +47,7 @@
+ // Per-channel encapsulator and 1024-to-256 gearbox
+ // ---------------------------------------------------------------------------
+ 
+-typedef enum { E_IDLE = 1, E_PREFETCH = 2, E_HEADER = 4, E_PAYLOAD = 8, E_TRAILER = 16 } EncoderState
++typedef enum { E_IDLE = 1, E_HEADER = 4, E_PAYLOAD = 8, E_TRAILER = 16 } EncoderState
+     deriving(Bits, Eq, FShow);
+ 
+ typedef struct {
+@@ -106,7 +106,11 @@
+     Reg#(Bit#(3)) headerCount <- mkReg(0);
+     Reg#(Bit#(3)) headerIndex <- mkReg(0);
+     Reg#(Bool) headerIsLast <- mkReg(False);
+-    Reg#(Bool) eventPrepared <- mkReg(False);
++    // The two payload slots cannot be reused until their EOF leaves frameQ.
++    // Mirror beat zero at ingress so starting a frame never needs BRAM port B.
++    Vector#(2, Reg#(Bit#(1024))) firstBeats <- replicateM(mkRegU);
++    Reg#(Bool) headerReady <- mkReg(False);
++    Reg#(ComputedHeader) stagedHeader <- mkRegU;
+     Reg#(Bit#(6)) lastHeaderBytes <- mkReg(0);
+     Reg#(Bit#(2)) padRemaining <- mkReg(0);
+     Reg#(Bit#(13)) payloadRemaining <- mkReg(0);
+@@ -136,7 +140,6 @@
+ 
+     Bit#(5) stateBits = pack(state);
+     Bool idle = stateBits[0] == 1;
+-    Bool prefetch = stateBits[1] == 1;
+     Bool headerPhase = stateBits[2] == 1;
+     Bool payloadPhase = stateBits[3] == 1;
+     Bool trailer = stateBits[4] == 1;
+@@ -149,12 +152,6 @@
+     rule trackPayloadWrite;
+         writeValid <= writeCaptured;
+     endrule
+-    // Header data is valid before the prefetched payload can be emitted. Its
+-    // registers update continuously, without a wide FSM-controlled enable.
+-    rule computeCurrentHeader;
+-        let header = computeTxHeader(current.descriptor, current.portConfig, current.path);
+-        headerWords <= header.words;
+-    endrule
+ 
+     rule commitPayloadWrite (writeValid);
+         payloadMem.a.put(True, stagedWrite.address, stagedWrite.data);
+@@ -197,10 +194,16 @@
+         frameQ.enq(word);
+     endrule
+ 
+-    rule loadPacket (idle && packetQ.notEmpty);
++    // Keep the descriptor at the head until assembly and egress can both accept it.
++    rule prepareHeader (!headerReady);
++        let packet = packetQ.first;
++        stagedHeader <= computeTxHeader(packet.descriptor, packet.portConfig, packet.path);
++        headerReady <= True;
++    endrule
++
++    rule loadPacket (idle && headerReady);
+         let packet = packetQ.first;
+-        let header = computeTxHeader(
+-            packet.descriptor, packet.portConfig, packet.path);
++        let header = stagedHeader;
+         Bool isMrc = packet.descriptor.wireProfile ==
+             WIRE_MRC_IPV4_ECMP_NO_ICRC;
+         dynamicAssert(header.lastWordBytes == 6 || header.lastWordBytes == 10 ||
+@@ -219,46 +222,49 @@
+             "M3 unsupported MRC data opcode");
+         packetQ.deq;
+         current <= packet;
+-        eventPrepared <= False;
++        // Both wire profiles start with a full, header-only 32-byte word.
++        // Launch it atomically with the egress record; release is still at EOF deq.
++        dynamicAssert(header.count >= 2 && header.words[0].be == '1, "M3 partial SOF");
++        let d = packet.descriptor;
++        assemblyQ.enq(FrameAssembly {
++            window: 0, offset: 0, outputOffset: 32, header: header.words[0],
++            payloadTake: 0, padTake: 0,
++            word: EthPacket {
++                data: 0, be: 0, sof: 1, eof: 0, requestId: d.requestId,
++                qpn: d.qpn, destQpn: d.destQpn, psn: d.psn,
++                isFirst: d.isFirst, isLast: d.isLast, trafficClass: d.trafficClass
++            }
++        });
++        headerReady <= False;
++        currentBeat <= firstBeats[packet.slot];
++        headerWords <= header.words;
+         headerCount <= header.count;
+-        headerIndex <= 0;
+-        headerIsLast <= header.count == 1;
++        headerIndex <= 1;
++        headerIsLast <= header.count == 2;
+         lastHeaderBytes <= header.lastWordBytes;
+         padRemaining <= header.padBytes;
+         payloadRemaining <= packet.descriptor.payloadLength;
+         currentBeatIndex <= 0;
+         intraBeatOffset <= 0;
+         nextBeatValid[1] <= False;
+-        readAddress <= { packet.slot, 5'd0 };
+-        readRequested <= True;
+-        state <= E_PREFETCH;
+-    endrule
+-
+-    rule prepareEgress (!idle && !eventPrepared);
++        state <= E_HEADER;
+         egressQ.enq(TxEgressEvent {
+-            requestId: current.descriptor.requestId,
+-            qpn: current.descriptor.qpn,
+-            psn: current.descriptor.psn,
+-            packetIndex: current.descriptor.packetIndex,
++            requestId: packet.descriptor.requestId,
++            qpn: packet.descriptor.qpn,
++            psn: packet.descriptor.psn,
++            packetIndex: packet.descriptor.packetIndex,
+             channel: channel,
+-            trafficClass: current.descriptor.trafficClass,
+-            evValid: pack(current.descriptor.wireProfile ==
++            trafficClass: packet.descriptor.trafficClass,
++            evValid: pack(packet.descriptor.wireProfile ==
+                 WIRE_MRC_IPV4_ECMP_NO_ICRC),
+-            profileId: current.path.profileId,
+-            evIndex: current.path.entryIndex,
+-            evGeneration: current.path.generation,
+-            entropy: current.path.entropy
++            profileId: packet.path.profileId,
++            evIndex: packet.path.entryIndex,
++            evGeneration: packet.path.generation,
++            entropy: packet.path.entropy
+         });
+-        eventPrepared <= True;
+-    endrule
+-
+-    rule captureFirstBeat (prefetch && readPending);
+-        currentBeat <= payloadMem.b.read;
+-        readPending <= False;
+-        state <= E_HEADER;
+     endrule
+ 
+-    rule requestNextBeat (!idle && !prefetch &&
++    rule requestNextBeat (!idle &&
+                           !trailer && payloadRemaining != 0 &&
+                           !readPending && !readRequested && !readReady && !nextBeatValid[1] &&
+                           zeroExtend(currentBeatIndex) + 1 < current.beatCount);
+@@ -267,7 +273,7 @@
+         readRequested <= True;
+     endrule
+ 
+-    rule captureNextBeat (!idle && !prefetch &&
++    rule captureNextBeat (!idle &&
+                           !trailer && readPending);
+         nextBeat[0] <= payloadMem.b.read;
+         nextBeatValid[0] <= True;
+@@ -300,7 +306,7 @@
+     Bool needsNextBeat = payloadRemaining > zeroExtend(beatSpace) &&
+         zeroExtend(payloadSlots) >= beatSpace;
+ 
+-    rule emitFrameWord (!idle && !prefetch && eventPrepared &&
++    rule emitFrameWord (!idle &&
+                         assemblyQ.notFull && (!needsNextBeat || nextBeatValid[1]));
+         HeaderWord header = headerPhase
+             ? headerWords[headerIndex] : unpack(0);
+@@ -311,7 +317,6 @@
+             2'd2: currentBeat[1023:512];
+             default: { nextLane, currentBeat[1023:768] };
+         endcase;
+-        Bool frameStart = headerPhase && headerIndex == 0;
+         let descriptor = current.descriptor;
+ 
+         assemblyQ.enq(FrameAssembly {
+@@ -324,7 +329,7 @@
+             word: EthPacket {
+             data: 0,
+             be: 0,
+-            sof: pack(frameStart),
++            sof: 0,
+             eof: pack(frameEnd),
+             requestId: descriptor.requestId,
+             qpn: descriptor.qpn,
+@@ -407,6 +412,7 @@
+     endinterface
+     method Action writePayload(
+         Bit#(1) slot, Bit#(5) beatIndex, Bit#(1024) data);
++        if (beatIndex == 0) firstBeats[slot] <= data;
+         payloadWrites.enq(PayloadWrite {
+             address: { slot, beatIndex }, data: data
+         });

@@ -1,16 +1,51 @@
 """Fast unit checks for RX export and fail-closed regression validation."""
 import ast
+import hashlib
 import json
+import runpy
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import export_quartus
+import measure_throughput
+import resign_timing
 import timing_iteration
 
 
 class RegressionChecks(unittest.TestCase):
+    def test_throughput_clock_cannot_exceed_signoff(self):
+        self.assertEqual(measure_throughput.measurement_frequency(425), 425)
+        self.assertEqual(measure_throughput.measurement_frequency(450, 425), 425)
+        for frequency in (450, 49, float('nan'), float('inf')):
+            with self.assertRaises(ValueError):
+                measure_throughput.measurement_frequency(425, frequency)
+
+    def test_frame_pacing_preserves_clock_and_line_units(self):
+        from fractions import Fraction
+        path = timing_iteration.MODULE / "cocotb/tests/test_rx_throughput.py"
+        module = ast.parse(path.read_text())
+        helper = next(node for node in module.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "frame_pacing_ticks")
+        namespace = {"Fraction": Fraction}
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), "exec"), namespace)
+        pacing = namespace["frame_pacing_ticks"]
+        for frequency, line, expected in ((400, 400, Fraction(4, 125)),
+                                           (200, 200, Fraction(4, 125)),
+                                           (200, 100, Fraction(8, 125)),
+                                           (200, 400, Fraction(2, 125)),
+                                           (200, 50, Fraction(16, 125)),
+                                           (450, 400, Fraction(9, 250))):
+            cycle_ticks, byte_ticks = pacing(frequency, line)
+            self.assertEqual(Fraction(byte_ticks, cycle_ticks), expected)
+        for frequency in (200, 400, 425, 440, 450, Fraction(799, 2)):
+            cycle_ticks, byte_ticks = pacing(frequency, 400)
+            legacy_frequency = Fraction(frequency)
+            for frame_bytes in (134, 326, 582, 1570, 4138):
+                self.assertEqual(Fraction((frame_bytes + 24) * byte_ticks, cycle_ticks),
+                                 Fraction((frame_bytes + 24) * legacy_frequency, 12500))
+
     def test_xml_requires_exact_count_and_no_skips(self):
         with tempfile.TemporaryDirectory() as directory:
             xml = Path(directory) / "result.xml"
@@ -22,6 +57,32 @@ class RegressionChecks(unittest.TestCase):
                 xml.write_text(f'<testsuites><testsuite><testcase><{child}/></testcase></testsuite></testsuites>')
                 with self.assertRaises(RuntimeError):
                     timing_iteration.verify_xml(xml, 1)
+
+    def test_runner_propagates_xml_failures_and_keeps_negative_gate_separate(self):
+        runner = runpy.run_path(str(timing_iteration.ROOT / "shared/python/openrdma_flow_tb/sim/runner.py"))
+        validate = runner["validate_results"]
+        with tempfile.TemporaryDirectory() as directory:
+            xml = Path(directory) / "results.xml"
+            xml.write_text('<testsuites><testsuite><testcase/></testsuite></testsuites>')
+            validate(xml, "short")
+            for tag in ("failure", "error", "skipped"):
+                xml.write_text(f'<testsuites><testsuite><testcase><{tag}/></testcase></testsuite></testsuites>')
+                with self.assertRaises(RuntimeError):
+                    validate(xml, "short")
+                validate(xml, "negative")
+            xml.write_text('<testsuites><testsuite><testcase/><testcase><skipped/></testcase></testsuite></testsuites>')
+            validate(xml, "short")
+            with self.assertRaises(RuntimeError):
+                validate(xml, "long")
+            for tag in ("failure", "error"):
+                xml.write_text(f'<testsuites><testsuite><testcase><{tag}/></testcase><testcase><skipped/></testcase></testsuite></testsuites>')
+                with self.assertRaises(RuntimeError):
+                    validate(xml, "short")
+            xml.write_text('<testsuites><testsuite/></testsuites>')
+            with self.assertRaises(RuntimeError):
+                validate(xml, "long")
+            with self.assertRaises(FileNotFoundError):
+                validate(Path(directory) / "missing.xml", "short")
 
     def test_module_mapping_comes_from_shared_make(self):
         directories = timing_iteration.module_dirs()
@@ -67,7 +128,8 @@ class RegressionChecks(unittest.TestCase):
 
 
 class ExportChecks(unittest.TestCase):
-    def export_fixture(self, directory, extra=(), fifo_logic=False, logic_fifo_profile="none"):
+    def export_fixture(self, directory, extra=(), fifo_logic=False, logic_fifo_profile="none",
+                       completion_primitive="SizedFIFO"):
         root = Path(directory)
         source = root / "source"
         source.mkdir()
@@ -88,9 +150,12 @@ class ExportChecks(unittest.TestCase):
         for name in names:
             (source / name).write_text(f"// Fixture: {name}\n")
         (source / "SizedFIFO.v").write_text("module SizedFIFO();\n   reg [p1width - 1 : 0] arr[0: p2depth2];\nendmodule\n")
+        completion = ("SizedFIFO #(.p1width(83), .p2depth(4)) completionQ();\n"
+                      if completion_primitive == "SizedFIFO" else
+                      f"{completion_primitive} #(.width(83), .guarded(1)) completionQ();\n")
         (source / "mkRxDmaLane.v").write_text(
-            "module mkRxDmaLane();\nSizedFIFO #(.p1width(83), .p2depth(4)) completionQ();\n"
-            "SizedFIFO #(.p1width(289), .p2depth(4)) admittedQ();\nendmodule\n")
+            "module mkRxDmaLane();\n" + completion
+            + "SizedFIFO #(.p1width(289), .p2depth(4)) admittedQ();\nendmodule\n")
         paths = sorted(source.glob("*.v"))
         helpers = {"collect_sources": lambda *args: paths, "executable_path": lambda _: bsc}
         with patch.object(export_quartus.runpy, "run_path", return_value=helpers):
@@ -158,6 +223,15 @@ class ExportChecks(unittest.TestCase):
             self.assertIn("SizedFIFO #(.p1width(289), .p2depth(4)) admittedQ", lane)
             self.assertEqual(set(manifest["bsc_source_sha256"]), {"mkRxTop.v", "mkRxDmaLane.v"})
 
+    def test_rx_control_profile_keeps_native_completion_fifo_implementations(self):
+        for primitive in ("FIFO1", "FIFO2"):
+            with self.subTest(primitive=primitive), tempfile.TemporaryDirectory() as directory:
+                root, source, manifest = self.export_fixture(
+                    directory, logic_fifo_profile="rx-control", completion_primitive=primitive)
+                self.assertEqual(len(manifest["logic_fifo_instances"]), 12)
+                self.assertEqual((root / "bundle/rtl/mkRxDmaLane.v").read_bytes(),
+                                 (source / "mkRxDmaLane.v").read_bytes())
+
     def test_selective_mapping_rejects_missing_instances(self):
         with self.assertRaisesRegex(RuntimeError, "exactly 8"):
             export_quartus.map_m4_control_fifos("module mkRxTop(); endmodule", "")
@@ -223,6 +297,59 @@ class TimingReportChecks(unittest.TestCase):
                 path.rename(output / path.name.replace("rx_core_400mhz", revision))
         return project, reports
 
+    def make_resign_reference(self, directory):
+        reference = Path(directory) / "reference"
+        reference.mkdir()
+        project = reference / "project"
+        project.mkdir()
+        self.make_reports(project)
+        (project / "rx_core_400mhz.qsf").write_text(
+            'set_global_assignment -name QIP_FILE /original/rtl/rx.qip\n'
+            'set_global_assignment -name SDC_FILE rx_core_400mhz.sdc\n')
+        (project / "timing_config.json").write_text(json.dumps({
+            "target_mhz": 400, "period_ns": 2.5, "fit_period_ns": 2.2}))
+        rtl = reference / "rtl/rtl"
+        rtl.mkdir(parents=True)
+        (rtl / "fixture.v").write_text("// immutable fixture\n")
+        (reference / "rtl/manifest.json").write_text(json.dumps({"sha256": {
+            "fixture.v": hashlib.sha256((rtl / "fixture.v").read_bytes()).hexdigest()}}))
+        (reference / "result.json").write_text(json.dumps({
+            "state": "passed", "passed": True, "target_mhz": 400,
+            "revision": "rx_core_400mhz", "tests": {"fixture": {"passed": 1}}}))
+        return reference
+
+    def test_resign_copies_evidence_and_only_changes_real_clock_and_bundle_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reference = self.make_resign_reference(directory)
+            before = {str(p.relative_to(reference)): p.read_bytes()
+                      for p in reference.rglob("*") if p.is_file()}
+            destination = Path(directory) / "resigned"
+            resign_timing.prepare_snapshot(reference, destination, 395)
+            self.assertFalse((destination / "result.json").exists())
+            self.assertTrue((destination / "parent_result.json").is_file())
+            self.assertTrue((destination / "project/parent_timing_reports/summary.tsv").is_file())
+            self.assertEqual((destination / "project/rx_core_400mhz.sdc").read_text(),
+                             timing_iteration.timing_sdc(395))
+            self.assertIn("QIP_FILE ../rtl/rx.qip", (destination / "project/rx_core_400mhz.qsf").read_text())
+            settings = json.loads((destination / "project/timing_config.json").read_text())
+            self.assertEqual(settings["target_mhz"], 395)
+            self.assertEqual(settings["physical_fit_target_mhz"], 400)
+            self.assertEqual(before, {str(p.relative_to(reference)): p.read_bytes()
+                                      for p in reference.rglob("*") if p.is_file()})
+            with self.assertRaises(FileExistsError):
+                resign_timing.prepare_snapshot(reference, destination, 395)
+            with self.assertRaises(ValueError):
+                resign_timing.prepare_snapshot(reference, reference / "nested", 395)
+
+    def test_resign_rejects_modified_rtl_before_copying(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reference = self.make_resign_reference(directory)
+            (reference / "rtl/rtl/fixture.v").write_text("// modified fixture\n")
+            destination = Path(directory) / "resigned"
+            with self.assertRaisesRegex(RuntimeError, "RTL changed"):
+                resign_timing.prepare_snapshot(reference, destination, 395)
+            self.assertFalse(destination.exists())
+
     def test_accepts_complete_positive_fixture(self):
         with tempfile.TemporaryDirectory() as directory:
             project, _ = self.make_reports(directory)
@@ -239,6 +366,21 @@ class TimingReportChecks(unittest.TestCase):
             path = reports / "summary.tsv"
             path.write_text(path.read_text().replace("0.010", "0.310"))
             self.assertTrue(timing_iteration.inspect_reports(project, 450, 0.3)["setup_margin_goal_met"])
+
+    def test_resigned_snapshot_keeps_database_name_but_checks_actual_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project, reports = self.make_reports(directory, target_mhz=450)
+            (project / "rx_core_450mhz.sdc").write_text(timing_iteration.timing_sdc(425))
+            (reports / "corner_1_fmax.rpt").write_text("; 426.08 MHz ; 426.08 MHz ; rx_clk ;\n")
+            result = timing_iteration.inspect_reports(project, 425, compiled_revision="rx_core_450mhz")
+            self.assertTrue(result["passed"])
+            with self.assertRaisesRegex(RuntimeError, "SDC differs"):
+                timing_iteration.inspect_reports(project, 450, compiled_revision="rx_core_450mhz")
+            with self.assertRaises(ValueError):
+                timing_iteration.inspect_reports(project, 425, compiled_revision="../rx_core_450mhz")
+            (reports / "corner_1_fmax.rpt").write_text("; 424.00 MHz ; 424.00 MHz ; rx_clk ;\n")
+            self.assertFalse(timing_iteration.inspect_reports(
+                project, 425, compiled_revision="rx_core_450mhz")["passed"])
 
     def test_400mhz_fmax_cannot_pass_450mhz(self):
         with tempfile.TemporaryDirectory() as directory:

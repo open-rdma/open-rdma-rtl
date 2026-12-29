@@ -193,7 +193,7 @@ def main() -> int:
 
     try:
         for simulator in ("verilator", "icarus"):
-            for target, expected in (("test-long", 16), ("test-quartus", 3)):
+            for target, expected in (("test-long", 18), ("test-quartus", 3)):
                 name = f"{target}-{simulator}"
                 execute(name, ["make", target, f"SIM={simulator}", f"PYTHON={sys.executable}"])
                 xml = MODULE / (f"build/cocotb/{simulator}/results-default-long.xml" if target == "test-long"

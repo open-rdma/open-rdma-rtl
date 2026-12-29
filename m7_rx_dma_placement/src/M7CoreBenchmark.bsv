@@ -1,4 +1,5 @@
 package M7CoreBenchmark;
+import Vector::*;
 import CommonTypes::*;
 import RxTypes::*;
 import RxDmaPlacement::*;

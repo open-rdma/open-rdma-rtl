@@ -44,6 +44,8 @@ class PendingRetry:
     state: str = "pending"  # pending | submitted | stale-awaiting | terminal
     request_id: int | None = None
     next_attempt_at: int = 0
+    result_phase: int = 0  # 0: none, 1: accepted, 2: final for request_id
+    final_status: int | None = None
 
 
 @dataclass
@@ -58,10 +60,11 @@ class Runtime:
     next_request_id: int = 1
     ondemand_requests: list[dict[str, Any]] = field(default_factory=list)
     retry_requests: list[dict[str, Any]] = field(default_factory=list)
-    results_seen: set[tuple[int, int, int]] = field(default_factory=set)
+    results_seen: set[tuple[int, int, int, int]] = field(default_factory=set)
     early_results: dict[tuple[int, int, int], dict[str, Any]] = field(default_factory=dict)
     stats: dict[str, int] = field(default_factory=dict)
     qp_cursor: int = 0
+    last_report_generation: int | None = None  # ordered M10 global stream
 
     # -- Report ingestion ---------------------------------------------------
     def ingest_notification(self, notification: dict[str, Any], report_bytes: bytes) -> bool:
@@ -85,31 +88,39 @@ class Runtime:
             self._count("bad_report")
             return False
         if (values["qpn"] != qpn
+                or values["nic_session_id"] != self.nic_session_id
                 or values["qp_epoch"] != notification["qp_epoch"]
                 or values["report_generation"] != notification["report_generation"]
                 or values["byte_length"] != notification["report_byte_length"]):
             self._count("identity_mismatch")
             return False
         cache = self.caches[qpn]
-        if cache.report is not None:
-            if values["qp_epoch"] != cache.report["qp_epoch"]:
-                cache.report = None
-                self._drop_qp_work(qpn)
-            elif not self._generation_newer(values["report_generation"],
-                                            cache.report["report_generation"]):
-                self._count("duplicate_report")
+        generation = values["report_generation"]
+        if (self.last_report_generation is not None
+                and not self._generation_newer(generation, self.last_report_generation)):
+            self._count("duplicate_report")
+            return False
+        previous = cache.report
+        if previous is not None and values["qp_epoch"] != previous["qp_epoch"]:
+            if not serial_le(previous["qp_epoch"], values["qp_epoch"], width=16):
+                self._count("stale_epoch_report")
                 return False
-            else:
-                old = cache.report["report_generation"]
+            previous = None
+            self._drop_qp_work(qpn)
         needs_refresh = bool(values["flags"] & ((1 << 4) | (1 << 5) | (1 << 6)))
-        if cache.report is not None and values["qp_epoch"] == cache.report["qp_epoch"]:
-            if values["report_generation"] > cache.report["report_generation"] + 1:
-                self._count("generation_gap")
-                needs_refresh = True
+        # M10 publishes one ordered global sequence, not a sequence per QP.
+        # A real gap has unknown ownership, so conservatively refresh all QPs.
+        if (self.last_report_generation is not None
+                and ((generation - self.last_report_generation) & 0xFFFFFFFF) != 1):
+            self._count("generation_gap")
+            for other in self.caches.values():
+                other.needs_refresh = True
+            needs_refresh = True
+        self.last_report_generation = generation
         cache.report = values
         cache.received_at = self.now_ns
         cache.needs_refresh = needs_refresh
-        self._rearm_or_cancel(qpn, values)
+        self._rearm_or_cancel(qpn, values, previous)
         self._count("reports_accepted")
         return True
 
@@ -146,13 +157,20 @@ class Runtime:
             self._queue(decision)
         return self._assemble_requests()
 
-    def _rearm_or_cancel(self, qpn: int, values: dict[str, Any]) -> None:
+    def _rearm_or_cancel(self, qpn: int, values: dict[str, Any],
+                         previous: dict[str, Any] | None = None) -> None:
         if values["outstanding_count"] == 0:
             self.deadlines.pop(qpn, None)
             self.deadline_armed[qpn] = False
             return
-        self.deadlines[qpn] = self.now_ns + TIMEOUT_NS
-        self.deadline_armed[qpn] = True
+        ack_progress = (previous is not None
+                        and values["ack_psn"] != previous["ack_psn"]
+                        and serial_le(previous["ack_psn"], values["ack_psn"]))
+        # First outstanding data/epoch arms the timer. Only cumulative ACK
+        # progress or a completed replay re-arms it, never report polling.
+        if not self.deadline_armed.get(qpn) or ack_progress:
+            self.deadlines[qpn] = self.now_ns + TIMEOUT_NS
+            self.deadline_armed[qpn] = True
 
     # -- Loss policy --------------------------------------------------------
     def decisions(self, qpn: int) -> list[dict[str, Any]]:
@@ -255,8 +273,17 @@ class Runtime:
 
     def _queue(self, decision: dict[str, Any]) -> None:
         key = (decision["qpn"], decision["qp_epoch"], decision["psn"])
-        if key in self.pending and self.pending[key].state not in ("terminal",):
-            return
+        previous = self.pending.get(key)
+        if previous is not None:
+            if previous.state != "terminal":
+                return
+            # A final result ends an attempt, not the ACK obligation. Only a
+            # SENT packet whose new ACK deadline expired may be replayed again;
+            # polling must not reset exhausted/denied attempts to attempt zero.
+            qpn = key[0]
+            if (previous.final_status != 2 or not self.deadline_armed.get(qpn)
+                    or self.now_ns < self.deadlines[qpn]):
+                return
         self.pending[key] = PendingRetry(
             key=key, report_generation=decision["report_generation"],
             trigger=decision["trigger_reason"], next_attempt_at=self.now_ns)
@@ -268,9 +295,19 @@ class Runtime:
         out: list[dict[str, Any]] = []
         for pending in ready[:SCAN_REQUEST_BUDGET]:
             qpn, epoch, psn = pending.key
-            cache = self.caches[qpn].report
+            qp_cache = self.caches[qpn]
+            cache = qp_cache.report
             if cache is None:
                 continue
+            if qp_cache.needs_refresh or self.now_ns - qp_cache.received_at > STALE_NS:
+                qp_cache.needs_refresh = True
+                self._request_refresh(qpn, reason=2)
+                continue
+            if (cache["qp_epoch"] != epoch or not self._psn_outstanding(cache, psn)
+                    or (cache["sack_bitmap"] >> ((psn - cache["sack_base"]) & 0xFFFFFF)) & 1):
+                pending.state = "terminal"
+                continue
+            pending.report_generation = cache["report_generation"]
             hole = self._hole(cache, qpn, psn)
             if hole is None:
                 pending.state = "terminal"
@@ -278,6 +315,8 @@ class Runtime:
             rid = self.next_request_id
             self.next_request_id += 1
             pending.request_id = rid
+            pending.result_phase = 0
+            pending.final_status = None
             pending.state = "submitted"
             entry = {
                 "retry_request_id": rid,
@@ -336,28 +375,43 @@ class Runtime:
 
     # -- Results ------------------------------------------------------------
     def on_result(self, result: dict[str, Any]) -> None:
-        key = (result["host_session_id"], result["nic_session_id"],
-               result["retry_request_id"])
-        if result["host_session_id"] != self.host_session_id:
+        if (result.get("host_session_id") != self.host_session_id
+                or result.get("nic_session_id") != self.nic_session_id):
             self._count("stale_result")
             return
-        if key in self.results_seen:
-            self._count("duplicate_result")
-            return
-        self.results_seen.add(key)
         pending = next((p for p in self.pending.values()
-                        if p.request_id == result["retry_request_id"]), None)
+                        if p.request_id == result.get("retry_request_id")), None)
         if pending is None:
             self._count("orphan_result")
             return
-        status = result["status"] & 0x7F
-        terminal = bool(result["status"] & 0x80) or status != 1
-        if status == 1:
+        if (tuple(result.get(name) for name in ("qpn", "qp_epoch", "psn"))
+                != pending.key
+                or result.get("report_generation") != pending.report_generation):
+            self._count("result_identity_mismatch")
             return
-        if status == 2:
+        key = (result["host_session_id"], result["nic_session_id"],
+               result["retry_request_id"], result.get("result_sequence", 0))
+        status = result["status"] & 0x7F
+        if status not in (1, 2, 3, 4, 5, 6):
+            self._count("bad_result")
+            return
+        # Sequence dedup alone is insufficient: conflicting finals and a late
+        # ACCEPTED must not re-open a finished attempt, even with a new sequence.
+        if (key in self.results_seen or pending.result_phase == 2
+                or (status == 1 and pending.result_phase == 1)):
+            self._count("duplicate_result")
+            return
+        self.results_seen.add(key)
+        if status == 1:
+            pending.result_phase = 1
+            return
+        pending.result_phase = 2
+        pending.final_status = status
+        if status in (2, 3, 6):
             pending.state = "terminal"
-        elif status in (3, 6):
-            pending.state = "terminal"
+            qpn = pending.key[0]
+            if status == 2 and self.deadline_armed.get(qpn):
+                self.deadlines[qpn] = self.now_ns + TIMEOUT_NS
         elif status in (4, 5):
             pending.attempt += 1
             if pending.attempt >= RETRY_LIMIT:
@@ -365,8 +419,7 @@ class Runtime:
             else:
                 pending.state = "pending"
                 pending.next_attempt_at = self.now_ns + self._backoff(pending.attempt)
-        if terminal:
-            self._count("results_terminal")
+        self._count("results_terminal")
 
     def _backoff(self, attempt: int) -> int:
         return min(BACKOFF_BASE_NS << attempt, BACKOFF_CAP_NS)

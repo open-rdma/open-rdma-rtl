@@ -91,6 +91,15 @@ class DecodedGdrpSubmission(Struct):
     _members_def = OrderedDict(qpn=Bit24, token=Bit64)
 
 
+class ParsedTxRequest(Struct):
+    _members_def = OrderedDict(
+        requestId=Bit16, qpn=Bit24, slotId=Bit18, debugSeq=Bit4,
+        pmtu=Bit3, startPsn=Bit24, psnCount=Bit18, localVa=Bit64,
+        mrBaseVa=Bit64, pgtOffset=Bit7, pageShift=Bit6,
+        mrcProfile=Bit1, remoteAddr=Bit64, len=Bit25, remoteKey=Bit32,
+    )
+
+
 class TxDmaReadRequest(Struct):
     _members_def = OrderedDict(
         requestId=Bit16,
@@ -99,8 +108,9 @@ class TxDmaReadRequest(Struct):
         debugSeq=Bit4,
         pmtu=Bit3,
         startPsn=Bit24,
-        psnCount=Bit17,
+        psnCount=Bit18,
         messageLength=Bit25,
+        mrcProfile=Bit1,
         dmaSeq=Bit16,
         physicalAddr=Bit64,
         remoteAddr=Bit64,
@@ -275,6 +285,7 @@ class TxReferenceModel:
                         startPsn=start_psn,
                         psnCount=psn_count,
                         messageLength=length,
+                        mrcProfile=0,
                         dmaSeq=len(outputs),
                         physicalAddr=physical_addr,
                         remoteAddr=remote_base + completed,

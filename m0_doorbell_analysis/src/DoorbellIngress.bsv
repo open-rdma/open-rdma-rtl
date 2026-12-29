@@ -85,6 +85,7 @@ interface DoorbellTxMvpIfc;
 
     interface PipeIn#(GdrpDoorbellWrite) doorbellIn;
     interface PipeOut#(TxDmaReadRequest) dmaReadReqOut;
+    method Action configureProfile(Bool value);
 endinterface
 
 module mkDoorbellTxMvp#(Bit#(64) doorbellBarOffset)(DoorbellTxMvpIfc);
@@ -99,6 +100,7 @@ module mkDoorbellTxMvp#(Bit#(64) doorbellBarOffset)(DoorbellTxMvpIfc);
     interface pgtConfig = mvp.pgtConfig;
     interface doorbellIn = decoder.doorbellIn;
     interface dmaReadReqOut = mvp.dmaReadReqOut;
+    method Action configureProfile(Bool value) = mvp.configureProfile(value);
 endmodule
 
 endpackage

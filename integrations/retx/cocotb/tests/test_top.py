@@ -50,6 +50,8 @@ W = {
                ("messageOffset", 25), ("payloadLength", 13), ("messageLength", 25),
                ("first", 1), ("last", 1), ("wireProfile", 2),
                ("evProfile", 2), ("mrcMsn", 16)],
+    "m3beat": [("requestId", 16), ("psn", 24), ("data", 1024), ("keep", 128),
+               ("sop", 1), ("eop", 1)],
     "result": [("retryRequestId", 32), ("hostSessionId", 32), ("nicSessionId", 32),
                ("qpn", 24), ("qpEpoch", 16), ("psn", 24), ("status", 8),
                ("reason", 8), ("fetchId", 16), ("reportGeneration", 32),
@@ -143,14 +145,68 @@ async def test_joint_recovery_loop(dut):
     assert r0["status"] == 1 and r0["resultSequence"] == 0, r0
     fetch = unpack(W["fetch"], await recv(dut, "fetchReqOut"))
     assert fetch["token"] == handle
+    full_keep = (1 << 128) - 1
     await send(dut, "fetchBeatIn", pack(W["beat"], dict(
-        fetchId=fetch["fetchId"], data=0xAA, keep=(1 << 64) - 1,
-        sop=1, eop=1, valid=1, last=1)))
+        fetchId=fetch["fetchId"], data=0xAA, keep=full_keep,
+        sop=1, eop=0, valid=1, last=0)))
+    await send(dut, "fetchBeatIn", pack(W["beat"], dict(
+        fetchId=fetch["fetchId"], data=0x55, keep=full_keep,
+        sop=0, eop=1, valid=1, last=1)))
     desc = unpack(W["m3desc"], await recv(dut, "m3DescOut"))
     assert desc["psn"] == target["psn"]
     assert desc["messageOffset"] == 256 and desc["messageLength"] == 1024
     assert desc["payloadLength"] == 256 and desc["destQpn"] == 0
-    m3raw = await recv(dut, "m3BeatOut")
-    assert (m3raw >> 1) & 1 == 1  # MSB-first: eop bit0, sop bit1
+    m3raw0 = await recv(dut, "m3BeatOut")
+    m3raw1 = await recv(dut, "m3BeatOut")
+    m3beat0 = unpack(W["m3beat"], m3raw0)
+    m3beat1 = unpack(W["m3beat"], m3raw1)
+    assert desc["requestId"] == target["request_id"]
+    assert m3beat0 == dict(requestId=desc["requestId"], psn=target["psn"],
+                           data=0xAA, keep=full_keep, sop=1, eop=0), m3beat0
+    assert m3beat1 == dict(requestId=desc["requestId"], psn=target["psn"],
+                           data=0x55, keep=full_keep, sop=0, eop=1), m3beat1
     r1 = unpack(W["result"], await recv(dut, "resultOut"))
     assert r1["status"] == 2 and r1["resultSequence"] == 1, r1
+    done = await recv(dut, "retryDoneOut")
+    # Holes are packet indices 1 and 3; initial reservations allocated handles
+    # 64/65/66/67 for indices 0/1/2/3 respectively. Follow the packet identity,
+    # not the hole list position or a contiguous replay-handle assumption.
+    assert done == replays[target["packet_index"]], (done, target, replays)
+    # A second successful retry on the other hole proves the observation tap
+    # neither steals nor duplicates lease-done events.
+    await send(dut, "retryIn", pack(W["retry"], dict(
+        retry_request_id=2, host_session_id=0x1234, qpn=0, trigger_reason=2,
+        qp_epoch=1, retry_attempt=0, psn=holes[1]["psn"],
+        record_handle=holes[1]["record_handle"],
+        report_generation=header["report_generation"],
+        expected_request_id=holes[1]["request_id"],
+        expected_packet_index=holes[1]["packet_index"])))
+    r2 = unpack(W["result"], await recv(dut, "resultOut"))
+    assert r2["status"] == 1 and r2["resultSequence"] == 0, r2
+    fetch2 = unpack(W["fetch"], await recv(dut, "fetchReqOut"))
+    assert fetch2["token"] == handle
+    await send(dut, "fetchBeatIn", pack(W["beat"], dict(
+        fetchId=fetch2["fetchId"], data=0x33, keep=full_keep,
+        sop=1, eop=0, valid=1, last=0)))
+    await send(dut, "fetchBeatIn", pack(W["beat"], dict(
+        fetchId=fetch2["fetchId"], data=0x44, keep=full_keep,
+        sop=0, eop=1, valid=1, last=1)))
+    desc2 = unpack(W["m3desc"], await recv(dut, "m3DescOut"))
+    assert desc2["psn"] == holes[1]["psn"] and desc2["payloadLength"] == 256
+    m3raw2 = await recv(dut, "m3BeatOut")
+    m3raw3 = await recv(dut, "m3BeatOut")
+    assert unpack(W["m3beat"], m3raw2) == dict(
+        requestId=desc2["requestId"], psn=holes[1]["psn"], data=0x33,
+        keep=full_keep, sop=1, eop=0)
+    assert unpack(W["m3beat"], m3raw3) == dict(
+        requestId=desc2["requestId"], psn=holes[1]["psn"], data=0x44,
+        keep=full_keep, sop=0, eop=1)
+    r3 = unpack(W["result"], await recv(dut, "resultOut"))
+    assert r3["status"] == 2 and r3["resultSequence"] == 1, r3
+    done2 = await recv(dut, "retryDoneOut")
+    assert done2 == replays[holes[1]["packet_index"]], (done2, holes[1], replays)
+    for cycle in range(8):
+        await RisingEdge(dut.CLK)
+        assert not dut.m3BeatOut_notEmpty.value, "unexpected extra M3 beat"
+        assert not dut.resultOut_notEmpty.value, "unexpected extra retry result"
+        assert not dut.retryDoneOut_notEmpty.value, "unexpected extra retryDone"

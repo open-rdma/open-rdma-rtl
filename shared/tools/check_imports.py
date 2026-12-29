@@ -32,6 +32,8 @@ def main() -> int:
         "openrdma_flow_tb.retx.bfm": root / "shared/python/openrdma_flow_tb/retx/bfm.py",
         "openrdma_flow_tb.sim.runner": root / "shared/python/openrdma_flow_tb/sim/runner.py",
         "openrdma_flow_tb.sim.expected_fatal": root / "shared/python/openrdma_flow_tb/sim/expected_fatal.py",
+        "openrdma_flow_tb.evidence": root / "shared/python/openrdma_flow_tb/evidence.py",
+        "openrdma_flow_tb.schema_check": root / "shared/python/openrdma_flow_tb/schema_check.py",
         "openrdma_flow.retx.codec": root / "shared/generated/retx/python/openrdma_flow/retx/codec.py",
     }
     errors: list[str] = []
@@ -44,7 +46,7 @@ def main() -> int:
         if actual != path.resolve():
             errors.append(f"{module} 来自 {actual}，期望 {path}")
 
-    excluded = {"reference", "build", "_bmad-output", ".archify"}
+    excluded = {"reference", "build", "results", "_bmad-output", ".archify"}
     forbidden_import = re.compile(
         r"^(?:from|import) (?:cocotb_bsv|model\.(?:common|m2|m3|rx_types|wire)|"
         r"bfm\.(?:m2|m3|common)|dma_phasea_model|retx_codec)(?:\s|\.|$)",

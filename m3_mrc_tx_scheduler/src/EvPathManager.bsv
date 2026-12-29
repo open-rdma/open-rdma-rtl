@@ -15,7 +15,7 @@ typedef struct {
     Bit#(1)   adminEnable;
     Bit#(32)  entropy;
     Bit#(2)   channel;
-    Bit#(8)   pathId;
+    MrcPathId pathId;
     Bit#(8)   generation;
     MrcEvState state;
 } MrcEvEntry deriving(Bits, Eq, FShow);
@@ -67,7 +67,7 @@ endfunction
 
 module mkEvPathManager(EvPathManagerIfc);
     Vector#(32, Reg#(MrcEvEntry)) entries <- replicateM(mkReg(unpack(0)));
-    Vector#(32, Reg#(MrcPathEntry)) paths <- replicateM(mkReg(unpack(0)));
+    Vector#(64, Reg#(MrcPathEntry)) paths <- replicateM(mkReg(unpack(0)));
     // EV_SKIP and EV_ASSUMED_BAD are mutually exclusive, so one deadline holds
     // either the skip expiry or the next probe time according to entry.state.
     Vector#(32, Reg#(Bit#(16))) stateDeadline <- replicateM(mkReg(0));
@@ -130,9 +130,8 @@ module mkEvPathManager(EvPathManagerIfc);
         let cfg = pathConfigQ.first;
         pathConfigQ.deq;
         pathChanged <= True;
-        dynamicAssert(cfg.pathId[7:5] == 0,
-            "M3 path table id must be less than 32");
-        paths[cfg.pathId[4:0]] <= MrcPathEntry {
+        Bit#(5) pathAddress = cfg.pathId[4:0];
+        paths[pathAddress] <= MrcPathEntry {
             valid: cfg.valid,
             adminEnable: cfg.adminEnable,
             outerDstIp: cfg.outerDstIp,
@@ -146,26 +145,19 @@ module mkEvPathManager(EvPathManagerIfc);
         let cfg = entryConfigQ.first;
         entryConfigQ.deq;
         entryChanged <= True;
-        dynamicAssert(cfg.pathId[7:5] == 0,
-            "M3 EV path id must be less than 32");
         Bit#(5) flatIndex = { cfg.profileId, cfg.entryIndex };
-        for (Integer i = 0; i < 32; i = i + 1) begin
-            if (flatIndex == fromInteger(i)) begin
-                let old = entries[i];
-                entries[i] <= MrcEvEntry {
-                    valid: cfg.valid,
-                    adminEnable: cfg.adminEnable,
-                    entropy: cfg.entropy,
-                    channel: cfg.channel,
-                    pathId: cfg.pathId,
-                    generation: old.generation + 1,
-                    state: cfg.valid == 1 && cfg.adminEnable == 1
-                        ? EV_GOOD : EV_DENIED
-                };
-                stateDeadline[i] <= cycleCounter;
-                probeOutstanding[i] <= False;
-            end
-        end
+        entries[flatIndex] <= MrcEvEntry {
+            valid: cfg.valid,
+            adminEnable: cfg.adminEnable,
+            entropy: cfg.entropy,
+            channel: cfg.channel,
+            pathId: cfg.pathId,
+            generation: entries[flatIndex].generation + 1,
+            state: cfg.valid == 1 && cfg.adminEnable == 1
+                ? EV_GOOD : EV_DENIED
+        };
+        stateDeadline[flatIndex] <= cycleCounter;
+        probeOutstanding[flatIndex] <= False;
     endrule
 
     rule applyFeedback (feedbackQ.notEmpty);
@@ -271,7 +263,8 @@ module mkEvPathManager(EvPathManagerIfc);
         Bit#(4) portMask = adminPortMask & localReachable & peerReachable;
         for (Integer i = 0; i < 32; i = i + 1) begin
             let entry = entries[i];
-            let path = paths[entry.pathId[4:0]];
+            Bit#(5) pathAddress = entry.pathId[4:0];
+            let path = paths[pathAddress];
             Bool present = path.valid == 1;
             Bit#(2) channel = present ? path.channel : entry.channel;
             Bit#(2) localPort = present ? path.localPort : entry.channel;
@@ -300,7 +293,6 @@ module mkEvPathManager(EvPathManagerIfc);
         Bit#(4) availableChannels,
         Bit#(4) allowedChannels);
         Vector#(4, MrcPathResolution) profiles = newVector;
-        Bit#(4) portMask = adminPortMask & localReachable & peerReachable;
         for (Integer profile = 0; profile < 4; profile = profile + 1) begin
             Bit#(8) available = 0;
             Bit#(8) allowed = 0;
@@ -308,9 +300,9 @@ module mkEvPathManager(EvPathManagerIfc);
                 let cached = resolvedEntries[profile * 8 + slot];
                 Bit#(2) channel = cached.path.channel;
                 available[slot] = pack(cached.good &&
-                    (availableChannels & portMask)[channel] == 1);
+                    availableChannels[channel] == 1);
                 allowed[slot] = pack(cached.good &&
-                    (allowedChannels & portMask)[channel] == 1);
+                    allowedChannels[channel] == 1);
             end
             Bit#(8) afterCursor = 0;
             for (Integer slot = 0; slot < 8; slot = slot + 1)

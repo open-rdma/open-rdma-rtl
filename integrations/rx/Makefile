@@ -74,3 +74,26 @@ timing-iteration:
 		--target-mhz "$(QUARTUS_TARGET_MHZ)" --seed "$(QUARTUS_SEED)" \
 		--setup-margin-ns "$(SETUP_MARGIN_NS)" --fit-margin-ns "$(FIT_MARGIN_NS)" \
 		--logic-fifo-profile "$(LOGIC_FIFO_PROFILE)"
+
+# Re-sign a copied routed snapshot; original evidence and RTL stay immutable.
+RESIGN_REFERENCE ?=
+RESIGN_TARGET_MHZ ?= 440
+.PHONY: resign-timing
+resign-timing:
+	@test -n "$(RESIGN_REFERENCE)" || \
+		{ printf '%s\n' 'Set RESIGN_REFERENCE to a completed timing iteration'; exit 2; }
+	$(PYTHON) tools/resign_timing.py --reference "$(RESIGN_REFERENCE)" \
+		--target-mhz "$(RESIGN_TARGET_MHZ)" --run-root "$(TIMING_RUN_ROOT)"
+
+# Saturating cycle-model benchmark; does not modify/recompile the signoff RTL.
+THROUGHPUT_REFERENCE ?= $(CURDIR)/build/timing-iterations/20261217-192338-84867e
+THROUGHPUT_SIZES ?= 256,512,1500,4068
+THROUGHPUT_LANES ?= 1,4
+THROUGHPUT_DELAYS ?= 0,20,100
+THROUGHPUT_WARMUP ?= 4000
+THROUGHPUT_WINDOW ?= 20000
+.PHONY: test-throughput
+test-throughput: preflight
+	BSC="$(BSC)" $(PYTHON) tools/measure_throughput.py --reference "$(THROUGHPUT_REFERENCE)" \
+		--sizes "$(THROUGHPUT_SIZES)" --lanes "$(THROUGHPUT_LANES)" \
+		--delays "$(THROUGHPUT_DELAYS)" --warmup "$(THROUGHPUT_WARMUP)" --window "$(THROUGHPUT_WINDOW)"

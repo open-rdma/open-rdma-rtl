@@ -67,11 +67,13 @@ Quartus 仍提示该器件系列的 clock uncertainty characteristics 为 prelim
 
 本模块是四 lane RX packet buffer。实现、综合封装、测试和工程脚本均位于本目录；公共类型和 BFM 仍只引用根级 `shared/`。
 
+M4 只检查物理帧字节流。为覆盖实验性本地 MRC 最大 PMTU，物理容量从 4138 提升到 **4173 byte = 74-byte Ethernet+IPv4+UDP+BTH+METH+RETH header + 4096-byte payload + 最多 3-byte BTH pad**；4096-byte payload 本身对齐，实际 TX oracle 帧是 4170 byte。4173 byte 需要 131 beat，故 wordIndex 扩为 9 bit、每槽每 bank 扩为 66 word，地址仍为 11 bit。回归用真实 Python TX `expected_frame`/packetize 生成 4170-byte 帧，并另测 4173 物理字节容量和 4174 拒绝；M5 的 legacy 4138 逻辑上限保持独立且不变。此次改动未重新做 Quartus/STA，原有 400 MHz 记录不能自动覆盖新的容量/索引逻辑。
+
 **已在 AGIB027R29A1E2VC 上证明上述核心基准满足 400 MHz，但尚未证明原板级顶层通过。** 两种工程的边界和约束不同，不能互相替代；生产系统仍须完成实际板级 Fitter 和多角落 TimeQuest。
 
 | 项目 | 当前实现 |
 |---|---|
-| lane / slot / 最大帧 | 4 lane，16 slot/lane，130 个 256-bit word/slot，最多 4138 byte |
+| lane / slot / 最大物理帧 | 4 lane，16 slot/lane，131 个 256-bit beat/slot（每 bank 66 word），最多 4173 byte（legacy 逻辑上限 4138 不变） |
 | payload 逻辑容量 | 260 KiB，不含 FIFO/header/metadata；物理 RAM 块消耗以 Fitter 为准 |
 | RAM | 每 lane 偶/奇两个同步双端口 bank，各 1040×256 bit；BSC BRAM read latency=2 |
 | 写入能力 | 每 lane 每周期一个 256-bit beat；四 lane 独立 |
@@ -82,7 +84,7 @@ Quartus 仍提示该器件系列的 clock uncertainty characteristics 为 prelim
 ### 原有风险与修改
 
 1. 原 payload 使用异步读 `RegFile`，把 tag 校验、地址计算、两次 256-bit 读取和输出选择串入一条组合路径。现在改为 `BRAM2Port` 同步 RAM，地址和输出均寄存，并将事务处理分级。
-2. 相邻两个 word 分布在偶/奇 bank，同周期读取，无需复制整个 payload 存储。bank 内地址为 `slot*65 + (wordIndex>>1)`；奇数起始索引时交换 low/high。最后一个 word 的 high 为零，非法请求不访问 RAM，返回 invalid 和全零数据。
+2. 相邻两个 word 分布在偶/奇 bank，同周期读取，无需复制整个 payload 存储。bank 内地址为 `slot*66 + (wordIndex>>1)`；奇数起始索引时交换 low/high。最后一个 word 的 high 为零，非法请求不访问 RAM，返回 invalid 和全零数据。
 3. BE 的 popcount/prefix 检查前移到独立流水级；空闲 slot 查找采用两级四选一，避免显式 16 级优先链。
 4. release 排队后暂停新的读校验，等待已经校验的读捕获完成，再回收槽位，避免旧请求读到新 generation 的数据。响应已捕获后，槽位可以回收，不依赖外部立即取走响应。
 5. 原透明测试顶层仅四 lane 的数据字段就约 6868 bit，尚不含握手。新增独立窄顶层，不把宽总线映射为板级引脚，也不通过常量绑定裁掉三个 lane 或 payload。
@@ -101,7 +103,7 @@ make -C m4_rx_packet_buffer test SIM=icarus PYTHON="$PY"
 make -C m4_rx_packet_buffer test-quartus SIM=icarus PYTHON="$PY"
 ```
 
-- 核心 10 例：原有 6 例，加长度预算边界/超长帧恢复、相邻 low/high 边界、在途 release/复用、读写并行/连续 ingress、随机响应背压及错误队列背压。随机并行用例还检查 128 beat 连续输入不退化为每两周期一个 beat。
+- 核心 11 例：原有 6 例，加长度预算边界/超长帧恢复、最大 PMTU MRC 物理帧边界、相邻 low/high 边界、在途 release/复用、读写并行/连续 ingress、随机响应背压及错误队列背压。随机并行用例还检查 128 beat 连续输入不退化为每两周期一个 beat。
 - 窄顶层 2 例：四 lane 任意数据、header/长度/tag 和 payload 完整回读，释放/旧 tag 错误、状态、非法命令和 command/response 背压。
 - Make 会核验 cocotb XML，避免 testcase 失败但 runner 退出码仍为 0 时误报成功。
 - 当前 short/long 是同一组用例，不把 long alias 称为额外覆盖。

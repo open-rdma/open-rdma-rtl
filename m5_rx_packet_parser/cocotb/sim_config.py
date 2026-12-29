@@ -2,8 +2,8 @@
 TARGETS = {
     "default": {
         "hdl_toplevel": "mkTestRxPacketParser",
-        "short_modules": ("tests.m5.test_packet_parser",),
-        "long_modules": ("tests.m5.test_packet_parser",),
+        "short_modules": ("tests.m5.test_packet_parser", "tests.m5.test_mrc_packet_parser"),
+        "long_modules": ("tests.m5.test_packet_parser", "tests.m5.test_mrc_packet_parser"),
         "suite_env": "RX_MVP_SUITE",
     },
     "timing": {

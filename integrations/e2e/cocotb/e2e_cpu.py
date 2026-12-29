@@ -50,6 +50,19 @@ class E2eCpu:
             raise AssertionError(f"CPU rejected report: {header!r} {notif!r}")
         return self.runtime.plan_retries(header["qpn"])
 
+    def on_result(self, result: dict[str, int]) -> None:
+        """Translate the hardware result at the host ABI transaction boundary."""
+        names = {
+            "retryRequestId": "retry_request_id", "hostSessionId": "host_session_id",
+            "nicSessionId": "nic_session_id", "qpEpoch": "qp_epoch",
+            "fetchId": "fetch_id", "reportGeneration": "report_generation",
+            "egressSequence": "egress_sequence", "resultSequence": "result_sequence",
+            "reason": "reason_code",
+        }
+        values = {names.get(k, k): int(v) for k, v in result.items()}
+        values.update(version=1, byte_length=40)
+        self.runtime.on_result(decode("RetryResult", encode("RetryResult", values)))
+
     @staticmethod
     def retry_bits(request: dict[str, Any]) -> tuple[int, dict[str, int]]:
         """Encode a CPU retry request into the NIC's struct-packed port value."""

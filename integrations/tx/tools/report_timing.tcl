@@ -1,8 +1,8 @@
 package require ::quartus::project
 package require ::quartus::sta
-if {$argc < 1 || $argc > 2} { error "Usage: <project-without-extension> ?target-mhz?" }
+if {$argc < 1 || $argc > 3} { error "Usage: <project-without-extension> ?target-mhz? ?fullchain?" }
 set target_mhz 400
-if {$argc == 2} { set target_mhz [lindex $argv 1] }
+if {$argc >= 2} { set target_mhz [lindex $argv 1] }
 if {![string is double -strict $target_mhz] || $target_mhz < 50 || $target_mhz > 1000} { error "Invalid target MHz" }
 set expected_period [expr {floor(1000000.0 / $target_mhz + 1.0e-9) / 1000.0}]
 set project [file normalize [lindex $argv 0]]
@@ -31,7 +31,17 @@ set inventory [open [file join $out registers.tsv] w]
 puts $inventory "group\tregisters"
 puts $inventory "all_internal\t[get_collection_size $regs]"
 puts $inventory "core_internal\t[get_collection_size $core]"
-foreach {name pattern} {m0 {*m0_*} m1 {*dma*} m2 {*packetizer*} m3 {*scheduler*} boundary {*boundary_*}} {
+set groups {m0 {*m0_*} m1 {*dma*} m2 {*packetizer*} m3 {*scheduler*} boundary {*boundary_*}}
+if {$argc == 3} {
+    if {[lindex $argv 2] ne "fullchain" || $target_mhz != 200} { error "Invalid benchmark" }
+    set groups {
+        m0 {*|m0|*} m1 {*|dma|*} m2 {*|m2|*} m3 {*|m3_*}
+        m4 {*buffer_lanes_*} m5 {*parser_*} m6 {*window_*} m7 {*dma_lanes_*} m8 {*ordered_*}
+        m9 {*|state|*} m10 {*|report|*} m11 {*|retry|*}
+        compactor {*|compactor|*} replay {*replay_*} boundary {*boundary_*}
+    }
+}
+foreach {name pattern} $groups {
     puts $inventory "$name\t[get_collection_size [get_registers $pattern]]"
 }
 close $inventory

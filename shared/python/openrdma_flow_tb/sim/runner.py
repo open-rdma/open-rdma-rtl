@@ -6,6 +6,7 @@ import importlib.util
 import os
 import shutil
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import ModuleType
 
@@ -43,6 +44,21 @@ def bsc_verilog_library() -> Path:
 
 def enabled(value: str | None) -> bool:
     return value is not None and value.lower() not in {"", "0", "false", "no"}
+
+
+def validate_results(path: Path, suite: str) -> None:
+    # Cocotb's runner can return normally after a failed regression. Negative
+    # suites have their own expected-fatal gate; ordinary suites must fail closed.
+    if suite == "negative":
+        return
+    root = ET.parse(path).getroot()
+    cases = root.findall(".//testcase")
+    skipped = [case.find("skipped") is not None for case in cases]
+    # Short suites can intentionally omit long-only tests, but must execute at
+    # least one case. Signoff/long suites still require every case to run.
+    if (not cases or any(root.findall(".//" + tag) for tag in ("failure", "error"))
+            or all(skipped) or (suite == "long" and any(skipped))):
+        raise RuntimeError(f"Cocotb regression failed or did not execute required tests: {path}")
 
 
 def main() -> None:
@@ -84,6 +100,8 @@ def main() -> None:
     build_args = ["--Wno-fatal", "--timing"] if simulator == "verilator" else []
 
     extra_env = dict(os.environ)
+    if target.get("test_filter"):
+        extra_env["COCOTB_TEST_FILTER"] = target["test_filter"]
     suite_env = target.get("suite_env")
     if suite_env:
         extra_env[suite_env] = args.suite
@@ -120,6 +138,7 @@ def main() -> None:
             results_xml=result_name,
             waves=waves,
         )
+        validate_results(cocotb_dir / result_name, args.suite)
     finally:
         sys.path[:] = original_path
 

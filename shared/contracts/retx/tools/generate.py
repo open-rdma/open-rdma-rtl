@@ -94,6 +94,9 @@ from __future__ import annotations
 
 import binascii
 
+# report_generation is M10's ordered global uint32 publication sequence
+# within a NIC session, including across QP epoch changes (serial wrap).
+# It is not a per-QP counter. Consumers detect gaps in the global stream.
 SCHEMA = {schema}
 CRC_FIELDS = {crc_fields}
 

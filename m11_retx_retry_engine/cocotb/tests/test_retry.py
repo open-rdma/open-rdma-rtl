@@ -96,15 +96,23 @@ async def test_admit_fetch_sent(dut):
     assert mb["sop"] == 1 and mb["eop"] == 1 and mb["data"] == 0xAA
     r1 = unpack(RESULT, await recv(dut, "resultOut"))
     assert r1["status"] == 2 and r1["resultSequence"] == 1, r1
+    assert await recv(dut, "retryDoneOut") == 0x99
 
 
 @cocotb.test()
 async def test_admission_denied_is_terminal(dut):
     cocotb.start_soon(Clock(dut.CLK, 2, unit="ns").start())
     await reset(dut)
+    dut.configure_hostSession.value = 0x1234
+    dut.configure_nicSession.value = 0x0BAD
+    dut.EN_configure.value = 1
+    await RisingEdge(dut.CLK)
+    dut.EN_configure.value = 0
+    await RisingEdge(dut.CLK)
     await send(dut, "retryIn", retry_entry(qpn=0x22, psn=200))
     await recv(dut, "admissionReqOut")
     await send(dut, "admissionGrantIn", pack(GRANT, dict(ok=0, status=3, reason=1)))
     r = unpack(RESULT, await recv(dut, "resultOut"))
     assert r["status"] == 3 and r["reason"] == 1 and r["resultSequence"] == 0
     assert int(dut.busy.value) == 0
+    assert not int(dut.retryDoneOut_notEmpty.value)

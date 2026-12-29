@@ -50,6 +50,7 @@ from openrdma_flow_tb.tx.model.m3 import (
 )
 
 from e2e_cpu import E2eCpu
+from runtime import TIMEOUT_NS
 from e2e_layouts import pack_named, unpack_named
 
 QPN = 7
@@ -172,13 +173,13 @@ class E2eTB:
         self._drop = None
 
     # -- bring-up -----------------------------------------------------------
-    async def initialize(self) -> None:
+    async def initialize(self, initial_psn=INITIAL_PSN) -> None:
         await self.configure_epoch(value=EPOCH)
         await self.configure_network(cfg=RX_NETWORK.pack())
         await self.configure_qp0(cfg=RxQpConfig(
             valid=1,
             qpn=QPN,
-            initialPsn=INITIAL_PSN,
+            initialPsn=initial_psn,
             pmtu=PMTU,
             rkey=RKEY,
             virtualBase=VIRT_BASE,
@@ -191,7 +192,7 @@ class E2eTB:
             hostSession=HOST_SESSION, nicSession=NIC_SESSION
         )
         await self.configure_retx_qp0(cfg=pack_named("qp", dict(
-            qpn=QPN, qpEpoch=EPOCH, initialPsn=INITIAL_PSN, enable=1
+            qpn=QPN, qpEpoch=EPOCH, initialPsn=initial_psn, enable=1
         )))
         await self.set_retx_epoch(epoch=EPOCH)
         await self.configure_tx()
@@ -526,6 +527,10 @@ async def _run_retry_scenario(dut) -> None:
             ),
             "retry SENT result",
         )
+        for result in tb.retx_results:
+            cpu.on_result(result)
+        assert cpu.runtime.pending[(QPN, EPOCH, drop_psn)].state == "terminal"
+        assert cpu.runtime.stats["results_terminal"] == 1
         # retry 完成后主数据流继续传输剩余 packet。
         await tb.feed_beats(beats_b[4:])
 
@@ -594,6 +599,114 @@ async def _run_retry_scenario(dut) -> None:
 async def test_cpu_driven_retry_keeps_main_dataflow(dut):
     """误码丢包 -> CPU report/retry -> M3 插入重传 -> 两条 message 完成。"""
     await _run_retry_scenario(dut)
+
+
+async def _run_timeout_loss(dut, length):
+    tb = E2eTB(dut)
+    await reset_dut(dut)
+    await tb.initialize()
+    payload = payload_bytes(length, 9)
+    context = make_context(1, INITIAL_PSN, length, MSG_A_ADDR)
+    packets = packetize(context, payload)
+    lost_psn = int(packets[-1].descriptor.psn)
+    tb.start_background(drop=lambda f: f.traffic_class == 0 and f.psn == lost_psn)
+    try:
+        await tb.feed_message(context, payload)
+        await tb.wait_for(lambda: len(tb.dropped) == 1, "tail dropped on wire")
+        for _ in range(100):
+            await RisingEdge(tb.clock)
+        cpu = E2eCpu(HOST_SESSION, NIC_SESSION)
+        requests = []
+        # Poll unchanged metadata before the timeout. This must not move the
+        # deadline; no subsequent packets exist to supply fast-retry SACKs.
+        for step in range(5):
+            cpu.runtime.now_ns = step * (TIMEOUT_NS // 4)
+            header, holes, notif = await tb.poll_report(expected_holes=1)
+            assert [int(h["psn"]) for h in holes] == [lost_psn]
+            assert cpu.ingest(header, holes, notif) == []
+            requests.extend(cpu.runtime.service())
+        assert len(requests) == 1, requests
+        assert (requests[0]["psn"], requests[0]["trigger_reason"]) == (lost_psn, 3)
+        bits, _ = cpu.retry_bits(requests[0])
+        await pipe_put(tb.retry_in, tb.clock, bits, cycles=_LONG)
+        await tb.wait_for(lambda: len(tb.cqes) == 1, "timeout replay CQE")
+        await tb.wait_for(lambda: any(int(r["status"]) == 2 for r in tb.retx_results),
+                          "timeout replay SENT")
+        for result in tb.retx_results:
+            cpu.on_result(result)
+        assert cpu.runtime.pending[(QPN, EPOCH, lost_psn)].state == "terminal"
+        assert cpu.runtime.stats["results_terminal"] == 1
+        assert tb.errors == [], tb.errors
+        assert len(tb.dropped) == 1
+        assert _reassembled(tb.dma_writes, PHYS_BASE + MSG_A_ADDR - VIRT_BASE,
+                            length) == payload
+        assert int(tb.cqes[0].bytes) == length and int(tb.cqes[0].success) == 1
+        final, holes, notif = await tb.poll_report(expected_holes=0)
+        assert cpu.ingest(final, holes, notif) == []
+        assert not cpu.runtime.deadline_armed[QPN]
+    finally:
+        await tb.stop_background()
+
+
+@cocotb.test(timeout_time=2_000_000, timeout_unit="ns")
+async def test_timeout_tail_loss(dut):
+    await _run_timeout_loss(dut, MSG_A_LEN)
+
+
+@cocotb.test(timeout_time=2_000_000, timeout_unit="ns")
+async def test_timeout_single_packet_loss(dut):
+    await _run_timeout_loss(dut, 100)
+
+
+@cocotb.test(timeout_time=5_000_000, timeout_unit="ns")
+async def test_sustained_reuse_wrap_and_timeout_replay(dut):
+    tb = E2eTB(dut)
+    await reset_dut(dut)
+    initial_psn = 0xFFFFF0
+    await tb.initialize(initial_psn)
+    tb.start_background(drop=lambda f: f.traffic_class == 0 and f.request_id % 12 == 0)
+    cpu = E2eCpu(HOST_SESSION, NIC_SESSION)
+    results_consumed = 0
+    try:
+        for index in range(96):
+            psn = (initial_psn + index) & 0xFFFFFF
+            address = MSG_A_ADDR + index * 128
+            payload = payload_bytes(128, index + 1)
+            await tb.feed_message(make_context(index + 1, psn, 128, address), payload)
+            if (index + 1) % 12 == 0:
+                await tb.wait_for(lambda: len(tb.dropped) == (index + 1) // 12,
+                                  "sustained packet loss")
+                for _ in range(100):
+                    await RisingEdge(tb.clock)
+                origin = cpu.runtime.now_ns
+                requests = []
+                for step in range(5):
+                    cpu.runtime.now_ns = origin + step * (TIMEOUT_NS // 4)
+                    header, holes, notif = await tb.poll_report(expected_holes=1)
+                    assert cpu.ingest(header, holes, notif) == []
+                    requests.extend(cpu.runtime.service())
+                assert len(requests) == 1 and requests[0]["psn"] == psn
+                bits, _ = cpu.retry_bits(requests[0])
+                await pipe_put(tb.retry_in, tb.clock, bits, cycles=_LONG)
+                await tb.wait_for(lambda: any(int(r["psn"]) == psn and int(r["status"]) == 2
+                                             for r in tb.retx_results), "sustained SENT")
+                for result in tb.retx_results[results_consumed:]:
+                    cpu.on_result(result)
+                results_consumed = len(tb.retx_results)
+                assert cpu.runtime.pending[(QPN, EPOCH, psn)].state == "terminal"
+            await tb.wait_for(lambda: len(tb.cqes) == index + 1, "sustained CQE")
+            await tb.wait_for(lambda: len(tb.retx_releases) == index + 1,
+                              "sustained packet release")
+            assert _reassembled(tb.dma_writes, PHYS_BASE + address - VIRT_BASE, 128) == payload
+            if (index + 1) % 12 == 0:
+                header, holes, notif = await tb.poll_report(expected_holes=0)
+                assert cpu.ingest(header, holes, notif) == []
+        assert not tb.errors
+        assert len(tb.dropped) == 8 and cpu.runtime.stats["results_terminal"] == 8
+        identities = [(r["psn"], r["recordHandle"]) for r in tb.retx_releases]
+        assert len(set(identities)) == len(identities) == 96
+    finally:
+        await tb.stop_background()
 
 
 async def _run_normal_scenario(dut) -> None:

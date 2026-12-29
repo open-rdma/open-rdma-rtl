@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://open-rdma.local/schemas/events.schema.json",
+  "title": "OpenRDMA canonical handshake events (JSONL)",
+  "oneOf": [
+    {"$ref": "#/$defs/event"},
+    {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/event"}}
+  ],
+  "$defs": {
+    "event": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["seq", "event", "time_unit", "endpoint", "attrs"],
+      "properties": {
+        "seq": {"type": "integer", "minimum": 0},
+        "event": {
+          "enum": ["doorbell_accepted", "submission_accepted", "request_accepted", "dma_req_first", "dma_req_beat", "dma_req_last", "dma_cpl_first", "dma_cpl_beat", "dma_cpl_last", "payload_first", "payload_beat", "payload_last", "tx_commit", "tx_eof", "network_inject", "network_arrival", "network_drop", "rx_sof", "rx_parse", "rx_admit", "rx_dma_req", "rx_dma_cpl", "rx_retire", "cqe", "flag_req", "flag_resp", "flag_credit", "retry_decision", "retry_admit", "retry_fetch", "retry_result", "retry_sent", "retry_commit", "retry_tx_eof", "fault_injected", "terminal_state", "harness_created", "configure_epoch", "configure_network", "configure_qp", "rx_error", "lifecycle", "control_operation", "measurement_begin", "measurement_end"]
+        },
+        "time": {"type": "number"},
+        "time_unit": {"enum": ["cycle", "ns"]},
+        "endpoint": {"type": "string", "minLength": 1},
+        "attrs": {"type": "object"}
+      },
+      "allOf": [{"if": {"required": ["time_unit"], "properties": {"time_unit": {"const": "cycle"}}}, "then": {"required": ["time"]}}]
+    }
+  }
+}

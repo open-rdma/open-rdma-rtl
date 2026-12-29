@@ -6,6 +6,7 @@ import CommonTypes :: *;
 import E2eTypes :: *;
 import RetxTypes :: *;
 import TxTypes :: *;
+import TxCountSideband :: *;
 
 // 在 MessageContext 进入 M2 的同一条路径上做旁路 WQE 注册：每个 message
 // 只登记一次，返回的 recordHandle 按 message 顺序转发给 packet tap。
@@ -28,17 +29,30 @@ module mkRetxWqeMonitor(RetxWqeMonitorIfc);
     FIFOF#(TxRequestId) pendingQ <- mkSizedFIFOF(8);
 
     Reg#(Bit#(16)) epoch <- mkReg(1);
+    TxCountSidebandIfc counts <- mkTxCountSideband;
+    FIFOF#(Tuple2#(MessageContext, Bit#(16))) registering <- mkSizedFIFOF(8);
 
     rule forwardContext (contextInQ.notEmpty && contextOutQ.notFull
-                         && registerQ.notFull && pendingQ.notFull);
+                         && pendingQ.notFull);
         let ctx = contextInQ.first;
-        TxPsnCount packetCount = packetCountForContext(ctx);
+        // Snapshot the epoch at acceptance, not when the count emerges.
+        counts.put(ctx);
+        registering.enq(tuple2(ctx, epoch));
+        pendingQ.enq(ctx.requestId);
+        contextOutQ.enq(ctx);
+        contextInQ.deq;
+    endrule
+
+    rule finishRegistration;
+        match {.ctx, .acceptedEpoch} = registering.first;
+        let packetCount <- counts.get;
+        registering.deq;
         PktOpcode firstOpcode = packetOpcodeForProfile(
             ctx.wireProfile, 1, pack(packetCount == 1));
         registerQ.enq(RetxWqeRegisterHw {
             qpn: ctx.qpn,
             destQpn: ctx.destQpn,
-            qpEpoch: epoch,
+            qpEpoch: acceptedEpoch,
             requestId: ctx.requestId,
             psnBase: ctx.startPsn,
             psnCount: ctx.psnCount,
@@ -54,9 +68,6 @@ module mkRetxWqeMonitor(RetxWqeMonitorIfc);
             mrcMsn: ctx.mrcMsn,
             msnValid: ctx.mrcMsnValid
         });
-        pendingQ.enq(ctx.requestId);
-        contextOutQ.enq(ctx);
-        contextInQ.deq;
     endrule
 
     rule takeResponse (respQ.notEmpty && pendingQ.notEmpty && recordQ.notFull);

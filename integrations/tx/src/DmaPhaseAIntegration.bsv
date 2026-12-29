@@ -3,6 +3,7 @@ package DmaPhaseAIntegration;
 import Assert :: *;
 import Connectable :: *;
 import FIFOF :: *;
+import SpecialFIFOs :: *;
 import Vector :: *;
 
 import CommonTypes :: *;
@@ -13,6 +14,7 @@ import MrcTxScheduler :: *;
 import MrcTxTypes :: *;
 import PacketAssembly :: *;
 import TxTypes :: *;
+import TxCountSideband :: *;
 
 // 集成顶层把两条输入路径合并：DmaChunkReq进入DMA数据通路，完整
 // MessageContext进入M2 packetization通路。两者在first chunk处按request ID
@@ -48,7 +50,9 @@ module mkContextChunkSynchronizer(ContextChunkSynchronizerIfc);
     FIFOF#(DmaChunkReq) chunkOutQ <- mkSizedFIFOF(2);
     FIFOF#(DmaMessageDone) expectedDoneQ <- mkSizedFIFOF(8);
     FIFOF#(TxMessageLifecycle) lifecycleQ <- mkSizedFIFOF(8);
-    FIFOF#(TxRequestId) releaseQ <- mkSizedFIFOF(2);
+    FIFOF#(Tuple2#(TxRequestId, TxQpn)) counting <- mkSizedFIFOF(8);
+    TxCountSidebandIfc counts <- mkTxCountSideband;
+    FIFOF#(TxRequestId) releaseQ <- mkSizedBypassFIFOF(2);
 
     // active-ID CAM覆盖从context/first-chunk admission到final TxCommit的完整
     // Phase-A生命周期，比DmaEngine自身的raw-payload生命周期更长。
@@ -68,6 +72,8 @@ module mkContextChunkSynchronizer(ContextChunkSynchronizerIfc);
     Maybe#(DmaSlot) selectedActiveSlot =
         dmaFindFreeSlot(~activeMask, activeCursor);
 
+    // Empty release queues forward the checked final commit in the same cycle.
+    // startMessage still waits until the released mask is registered.
     // final TxCommit反馈在这里回收active-ID slot；release必须唯一命中，
     // 否则说明生命周期记录丢失、重复或次序错误。
     rule releaseLifecycle (releaseQ.notEmpty);
@@ -102,7 +108,7 @@ module mkContextChunkSynchronizer(ContextChunkSynchronizerIfc);
     rule startMessage (contextQ.notEmpty && chunkQ.notEmpty && !inMessage &&
                        chunkQ.first.isFirst && !firstIdActive &&
                        isValid(selectedActiveSlot) && contextOutQ.notFull &&
-                       chunkOutQ.notFull && lifecycleQ.notFull &&
+                       chunkOutQ.notFull && counting.notFull &&
                        (!chunkQ.first.isLast || expectedDoneQ.notFull) &&
                        !releaseQ.notEmpty);
         let messageContext = contextQ.first;
@@ -130,11 +136,10 @@ module mkContextChunkSynchronizer(ContextChunkSynchronizerIfc);
 
         contextOutQ.enq(messageContext);
         chunkOutQ.enq(chunk);
-        lifecycleQ.enq(TxMessageLifecycle {
-            requestId: messageContext.requestId,
-            qpn: messageContext.qpn,
-            packetCount: packetCount
-        });
+        // Compute the lifecycle sideband in parallel with M2 and DMA. The
+        // commit tracker waits for this record; only a checked commit frees ID.
+        counting.enq(tuple2(messageContext.requestId, messageContext.qpn));
+        counts.put(messageContext);
         contextQ.deq;
         chunkQ.deq;
 
@@ -164,6 +169,15 @@ module mkContextChunkSynchronizer(ContextChunkSynchronizerIfc);
             runningLength <= truncate(firstLengthWide);
             runningChunkCount <= 1;
         end
+    endrule
+
+    rule publishLifecycle;
+        match {.requestId, .qpn} = counting.first;
+        let count <- counts.get;
+        lifecycleQ.enq(TxMessageLifecycle {
+            requestId: requestId, qpn: qpn, packetCount: count
+        });
+        counting.deq;
     endrule
 
     // continuation不重复发送context，只校验tag/seq和累计length并转发chunk；
@@ -266,7 +280,7 @@ module mkTxCommitTracker(TxCommitTrackerIfc);
     FIFOF#(TxMessageLifecycle) lifecycleQ <- mkSizedFIFOF(8);
     FIFOF#(TxCommit) commitQ <- mkSizedFIFOF(2);
     FIFOF#(TxCommit) checkedQ <- mkSizedFIFOF(2);
-    FIFOF#(TxRequestId) releaseQ <- mkSizedFIFOF(2);
+    FIFOF#(TxRequestId) releaseQ <- mkSizedBypassFIFOF(2);
     Reg#(TxPsnCount) expectedPacketIndex <- mkReg(0);
 
     rule checkCommit (lifecycleQ.notEmpty && commitQ.notEmpty &&

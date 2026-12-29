@@ -1,0 +1,5 @@
+read_verilog -sv -formal build/mkE4Decoder.v;
+read_verilog -sv -formal /home/ziheng/.local/opt/bsc-2025.01.1/lib/Verilog/FIFO2.v;
+read_verilog -sv -formal harness/e4_doorbell.v;
+prep -top e4_doorbell; flatten; async2sync; opt; memory_map;
+sat -verify -prove-asserts -set-assumes -seq 12 -set-init-zero -set-at 1 RST_N 0 -set-at 1 EN_in 0 -set-at 1 EN_out 0 -set-at 12 RST_N 1 -set-at 12 EN_in 0 -set-at 12 EN_out 0 -show-inputs -show-regs
